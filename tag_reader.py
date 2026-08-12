@@ -249,6 +249,18 @@ def write_formatted_csv(data, is_array, output_path, compact=False):
             writer.writerow([v if v is not None else '' for v in values])
 
 
+def _array_element_key(parent_key, offset):
+    """Build key for list element i when parent may already end in [start].
+
+    pycomm3 returns tag[0]{N} as { 'tag[0]': [N items] }. Absolute indices
+    must be tag[start], tag[start+1], ... — not tag[start][0], tag[start][1].
+    """
+    match = re.search(r'^(.*)\[(\d+)\]$', parent_key)
+    if match:
+        return f"{match.group(1)}[{int(match.group(2)) + offset}]"
+    return f"{parent_key}[{offset}]"
+
+
 def flatten_dict(d, parent_key='', sep='.'):
     items = []
     for k, v in d.items():
@@ -257,11 +269,11 @@ def flatten_dict(d, parent_key='', sep='.'):
             items.extend(flatten_dict(v, new_key, sep=sep).items())
         elif isinstance(v, list):
             for i, item in enumerate(v):
+                elem_key = _array_element_key(new_key, i)
                 if isinstance(item, dict):
-                    items.extend(flatten_dict(
-                        item, f"{new_key}[{i}]", sep=sep).items())
+                    items.extend(flatten_dict(item, elem_key, sep=sep).items())
                 else:
-                    items.append((f"{new_key}[{i}]", item))
+                    items.append((elem_key, item))
         else:
             items.append((new_key, v))
 
