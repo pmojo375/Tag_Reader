@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import csv
 from datetime import datetime
 import json
 import os
+import re
 import threading
 from typing import Any
 
@@ -48,8 +50,10 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
+    QSizePolicy,
     QSpinBox,
     QSplitter,
+    QTabWidget,
     QTableView,
     QTableWidget,
     QTableWidgetItem,
@@ -69,6 +73,7 @@ from .formatter import (
     write_formatted_xlsx,
     write_raw_csv,
 )
+from .live_chart import LiveChartPopoutWindow, LiveChartWidget
 from .mock_plc import DEMO_EXAMPLES, DEMO_PATH
 from .plc_client import (
     PlcSessionManager,
@@ -82,6 +87,9 @@ from .tag_query import describe_query, split_tag_inputs
 from .theme import apply_theme
 
 MAX_RECENT_ITEMS = 12
+_MAX_POLL_ROWS = 50_000
+_IDENTITY_ENTRY_RE = re.compile(r"^(.+?)\s*\(([^()]+)\)$")
+
 _LAYOUT_OPTIONS = [
     ("Wide", "wide"),
     ("Compact Wide", "compact"),
@@ -102,7 +110,7 @@ _ROUND_OPTIONS = [
 
 
 class PreviewTableModel(QAbstractTableModel):
-    """Virtual table model for fast preview of large UDT and array exports."""
+    """Virtual table model for fast preview and live polling row appends."""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -114,6 +122,18 @@ class PreviewTableModel(QAbstractTableModel):
         self._headers = list(headers)
         self._rows = list(rows)
         self.endResetModel()
+
+    def append_rows(self, new_rows: list[list[Any]]) -> None:
+        if not new_rows:
+            return
+        start = len(self._rows)
+        end = start + len(new_rows) - 1
+        self.beginInsertRows(QModelIndex(), start, end)
+        self._rows.extend(new_rows)
+        self.endInsertRows()
+
+    def get_data(self) -> tuple[list[str], list[list[Any]]]:
+        return list(self._headers), [list(row) for row in self._rows]
 
     def clear(self) -> None:
         self.set_data([], [])
@@ -155,6 +175,52 @@ class PreviewTableModel(QAbstractTableModel):
         if orientation == Qt.Vertical:
             return str(section + 1)
         return None
+
+
+def _write_export_files(
+    *,
+    header: list[str],
+    rows: list[list[Any]],
+    raw_data: dict[str, Any] | None,
+    poll_raw_history: list[tuple[str, dict[str, Any]]] | None,
+    file_name: str,
+    save_location: str,
+    ext: str,
+    include_raw: bool,
+    use_timestamp: bool,
+    metadata: dict[str, Any],
+) -> tuple[str, str | None]:
+    """Write formatted export (CSV/XLSX/JSON) and optional synchronized _raw CSV."""
+    formatted_path, raw_path = resolve_output_paths(
+        file_name,
+        save_location,
+        ext=ext,
+        include_raw=include_raw,
+        use_timestamp=use_timestamp,
+    )
+    if raw_path:
+        if poll_raw_history is not None:
+            with open(raw_path, "w", newline="", encoding="utf-8-sig") as handle:
+                writer = csv.writer(handle)
+                writer.writerow(["timestamp", "tag", "value"])
+                for ts_str, sample_raw in poll_raw_history:
+                    for tag, val in sample_raw.items():
+                        writer.writerow([ts_str, tag, "" if val is None else val])
+        elif raw_data is not None:
+            write_raw_csv(raw_data, raw_path)
+
+    if ext == ".csv":
+        write_formatted_csv(header, rows, formatted_path)
+    elif ext == ".xlsx":
+        write_formatted_xlsx(header, rows, formatted_path)
+    elif ext == ".json":
+        json_raw: Any = raw_data if raw_data is not None else [
+            {"timestamp": ts_str, "values": sample_raw}
+            for ts_str, sample_raw in (poll_raw_history or [])
+        ]
+        write_formatted_json(json_raw, header, rows, metadata, formatted_path)
+
+    return formatted_path, raw_path
 
 
 class PlcConnectWorker(QThread):
@@ -227,50 +293,52 @@ class TagReadWorker(QThread):
                 round_digits=self._request["round_digits"],
             )
 
+            timestamp_dt = datetime.now()
+            timestamp_str = timestamp_dt.strftime("%Y-%m-%d %H:%M:%S")
             formatted_path = ""
             raw_path: str | None = None
             mode = self._request["mode"]
 
             if mode == "export":
-                formatted_path, raw_path = resolve_output_paths(
-                    self._request["file_name"],
-                    self._request["save_location"],
+                metadata = {
+                    "version": __version__,
+                    "plc_path": batch.ip_path,
+                    "plc_identity": self._request.get("identity_name"),
+                    "plc_info": batch.plc_info,
+                    "demo_mode": batch.is_demo,
+                    "tag_query": self._request["tag_text"],
+                    "layout": self._request["layout"],
+                    "round_digits": self._request["round_digits"],
+                    "elapsed_sec": round(batch.elapsed_sec, 4),
+                    "timestamp": timestamp_dt.isoformat(timespec="seconds"),
+                }
+                formatted_path, raw_path = _write_export_files(
+                    header=header,
+                    rows=rows,
+                    raw_data=batch.raw_data,
+                    poll_raw_history=None,
+                    file_name=self._request["file_name"],
+                    save_location=self._request["save_location"],
                     ext=self._request["ext"],
                     include_raw=self._request["include_raw"],
                     use_timestamp=self._request["use_timestamp"],
+                    metadata=metadata,
                 )
-                if raw_path:
-                    write_raw_csv(batch.raw_data, raw_path)
-
-                ext = self._request["ext"]
-                if ext == ".csv":
-                    write_formatted_csv(header, rows, formatted_path)
-                elif ext == ".xlsx":
-                    write_formatted_xlsx(header, rows, formatted_path)
-                elif ext == ".json":
-                    metadata = {
-                        "version": __version__,
-                        "plc_path": batch.ip_path,
-                        "plc_info": batch.plc_info,
-                        "demo_mode": batch.is_demo,
-                        "tag_query": self._request["tag_text"],
-                        "layout": self._request["layout"],
-                        "round_digits": self._request["round_digits"],
-                        "elapsed_sec": round(batch.elapsed_sec, 4),
-                        "timestamp": datetime.now().isoformat(timespec="seconds"),
-                    }
-                    write_formatted_json(
-                        batch.raw_data, header, rows, metadata, formatted_path
-                    )
-            elif mode == "poll":
+            elif mode == "poll" and self._request.get("auto_save"):
                 formatted_path = self._request["poll_path"]
-                ts = datetime.now().isoformat(timespec="seconds")
-                append_poll_csv(formatted_path, header, rows, ts)
+                append_poll_csv(
+                    formatted_path,
+                    header,
+                    rows,
+                    timestamp_dt.isoformat(timespec="seconds"),
+                )
 
             payload = {
                 "batch": batch,
                 "header": header,
                 "rows": rows,
+                "timestamp_dt": timestamp_dt,
+                "timestamp_str": timestamp_str,
                 "formatted_path": formatted_path,
                 "raw_path": raw_path,
                 "request": self._request,
@@ -282,13 +350,152 @@ class TagReadWorker(QThread):
             self.read_completed.emit(False, None, str(exc))
 
 
+class PlcIdentitiesDialog(QDialog):
+    """Manage named PLC IP/path identities (e.g. 'CompanyX' -> '192.168.1.50/2')."""
+
+    def __init__(
+        self,
+        identities: dict[str, str],
+        initial_ip: str = "",
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Manage PLC Identities")
+        self.resize(560, 400)
+
+        self.identities: dict[str, str] = dict(identities)
+        self.selected_identity_name: str = ""
+
+        root = QVBoxLayout(self)
+
+        hint = QLabel(
+            "Save friendly names for PLC IP addresses or CIP paths so you don't "
+            "have to remember them.",
+            self,
+        )
+        hint.setObjectName("mutedLabel")
+        hint.setWordWrap(True)
+        root.addWidget(hint)
+
+        self.table = QTableWidget(0, 2, self)
+        self.table.setHorizontalHeaderLabels(["Identity Name", "IP Address / CIP Path"])
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table.setAlternatingRowColors(True)
+        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        root.addWidget(self.table, 1)
+
+        form_box = QGroupBox("Add / Edit Identity", self)
+        form = QFormLayout(form_box)
+        self.name_input = QLineEdit(form_box)
+        self.name_input.setPlaceholderText("e.g. CompanyX or Line3_Sta30")
+        self.name_input.setClearButtonEnabled(True)
+
+        self.ip_input = QLineEdit(form_box)
+        self.ip_input.setPlaceholderText("e.g. 192.168.1.50/2 or sim://demo")
+        self.ip_input.setClearButtonEnabled(True)
+        if initial_ip:
+            self.ip_input.setText(initial_ip)
+
+        form.addRow("Name:", self.name_input)
+        form.addRow("IP / Path:", self.ip_input)
+
+        edit_btns = QHBoxLayout()
+        self.save_btn = QPushButton("Save", form_box)
+        self.save_btn.setObjectName("primaryButton")
+        self.delete_btn = QPushButton("Delete", form_box)
+        self.delete_btn.setEnabled(False)
+        edit_btns.addWidget(self.save_btn)
+        edit_btns.addWidget(self.delete_btn)
+        edit_btns.addStretch()
+        form.addRow("", edit_btns)
+        root.addWidget(form_box)
+
+        bottom_row = QHBoxLayout()
+        self.use_btn = QPushButton("Use Selected", self)
+        self.use_btn.setEnabled(False)
+        close_btn = QPushButton("Close", self)
+        bottom_row.addWidget(self.use_btn)
+        bottom_row.addStretch()
+        bottom_row.addWidget(close_btn)
+        root.addLayout(bottom_row)
+
+        self.table.itemSelectionChanged.connect(self._on_selection_changed)
+        self.table.cellDoubleClicked.connect(lambda _r, _c: self._use_selected())
+        self.save_btn.clicked.connect(self._save_identity)
+        self.delete_btn.clicked.connect(self._delete_identity)
+        self.use_btn.clicked.connect(self._use_selected)
+        close_btn.clicked.connect(self.accept)
+
+        self._refresh_table()
+
+    def _refresh_table(self, select_name: str = "") -> None:
+        names = sorted(self.identities.keys(), key=str.lower)
+        self.table.setRowCount(len(names))
+        selected_row = -1
+        for row, name in enumerate(names):
+            self.table.setItem(row, 0, QTableWidgetItem(name))
+            self.table.setItem(row, 1, QTableWidgetItem(self.identities[name]))
+            if select_name and name == select_name:
+                selected_row = row
+        if selected_row >= 0:
+            self.table.selectRow(selected_row)
+        self._on_selection_changed()
+
+    def _on_selection_changed(self) -> None:
+        row = self.table.currentRow()
+        has_sel = 0 <= row < self.table.rowCount()
+        self.delete_btn.setEnabled(has_sel)
+        self.use_btn.setEnabled(has_sel)
+        if has_sel:
+            name = self.table.item(row, 0).text()
+            ip = self.table.item(row, 1).text()
+            self.name_input.setText(name)
+            self.ip_input.setText(ip)
+
+    def _save_identity(self) -> None:
+        name = self.name_input.text().strip()
+        ip = self.ip_input.text().strip()
+        if not name:
+            QMessageBox.warning(self, "Invalid Identity", "Identity name cannot be empty.")
+            return
+        if not ip:
+            QMessageBox.warning(self, "Invalid Identity", "IP address / path cannot be empty.")
+            return
+
+        # Replace existing key matching case-insensitively so renaming case stays clean
+        existing_match = next((k for k in self.identities if k.lower() == name.lower()), None)
+        if existing_match and existing_match != name:
+            del self.identities[existing_match]
+        self.identities[name] = ip
+        self._refresh_table(select_name=name)
+
+    def _delete_identity(self) -> None:
+        row = self.table.currentRow()
+        if row < 0 or row >= self.table.rowCount():
+            return
+        name = self.table.item(row, 0).text()
+        self.identities.pop(name, None)
+        self.name_input.clear()
+        self.ip_input.clear()
+        self._refresh_table()
+
+    def _use_selected(self) -> None:
+        row = self.table.currentRow()
+        if 0 <= row < self.table.rowCount():
+            self.selected_identity_name = self.table.item(row, 0).text()
+            self.accept()
+
+
 class HelpDialog(QDialog):
     """Scrollable, resizable usage guide with formatted HTML and examples."""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setWindowTitle("Tag Reader Tool — Usage Guide")
-        self.resize(740, 620)
+        self.resize(760, 650)
 
         layout = QVBoxLayout(self)
         browser = QTextBrowser(self)
@@ -297,22 +504,43 @@ class HelpDialog(QDialog):
             f"""
             <h2>Tag Reader Tool v{__version__}</h2>
             <p>Read tags, arrays, and UDT structures from Allen-Bradley Logix PLCs
-            (or the built-in simulated PLC) and preview or export them to CSV, Excel, or JSON.</p>
+            (or the built-in simulated PLC), inspect them in a live table or chart,
+            and export to CSV, Excel, or JSON only when you ask.</p>
 
             <h3>Quick Start</h3>
             <ol>
-              <li>Enter a PLC IP/path (for example <code>192.168.1.10</code> or
-                  <code>192.168.1.10/2</code> for slot 2) — or check <b>Demo PLC</b>
-                  to test offline with no hardware.</li>
+              <li>Enter a PLC IP/path (e.g. <code>192.168.1.10</code> or
+                  <code>192.168.1.10/2</code>), choose a saved <b>Identity</b>
+                  (e.g. <code>CompanyX</code>), or check <b>Demo PLC</b> to test offline.</li>
               <li>Optionally click <b>Connect</b> and <b>Browse Tags...</b> to search the
                   controller's tags and UDT members.</li>
-              <li>Enter one or more tag queries and click <b>Read &amp; Export</b>
-                  (or <b>Preview Only</b>).</li>
+              <li>Click <b>Read</b> (or press <b>Enter</b>) to load data into the preview
+                  table without writing any file. Click <b>Export</b> anytime to save the
+                  loaded data, or <b>Read &amp; Export</b> to do both at once.</li>
             </ol>
 
+            <h3>Named PLC Identities</h3>
+            <p>Click <b>Identities...</b> next to the PLC IP field (or
+            <b>File → Manage PLC Identities...</b>) to save named addresses like
+            <code>CompanyX → 192.168.1.50/2</code>. You can select them from the dropdown
+            or type the identity name directly.</p>
+
+            <h3>Polling &amp; Live Chart</h3>
+            <ul>
+              <li>Click <b>Start Polling</b> to read on an interval. Each sample is appended
+                  to the <b>Table</b> tab with a <code>timestamp</code> column.</li>
+              <li>By default, polling keeps samples in memory until you click <b>Export</b>.
+                  Check <b>Auto-save CSV</b> to also stream samples to a rolling CSV file.</li>
+              <li>With <b>Live Chart</b> checked, switch to the <b>Live Chart</b> tab to watch
+                  live trend lines. For UDTs or multi-tag reads, use the <b>Chart Tags</b>
+                  sidebar to search and check/uncheck which numeric tags are plotted.</li>
+              <li>Click <b>Pop Out</b> to move the Live Chart onto another monitor, and
+                  <b>Dock Back</b> (or close the pop-out window) to return it without losing data.</li>
+            </ul>
+
             <h3>Offline Testing (Demo PLC)</h3>
-            <p>Toggle <b>Demo PLC</b> (or type <code>sim://demo</code> as the IP) to explore
-            realistic simulated tags including nested UDT arrays, 2D arrays, UTF-8 strings,
+            <p>Toggle <b>Demo PLC</b> (or type <code>sim://demo</code>) to explore
+            simulated tags including nested UDT arrays, 2D arrays, UTF-8 strings,
             leading-zero barcodes, and float rounding artifacts.</p>
             <ul>
               <li><code>sim://offline</code> — test unreachable PLC error handling.</li>
@@ -321,8 +549,6 @@ class HelpDialog(QDialog):
             </ul>
 
             <h3>Tag Syntax &amp; Multi-Index Control</h3>
-            <p>You can control <i>which</i> array dimension(s) to expand using inline ranges,
-            trailing shorthand, or <code>{{*}}</code> wildcards:</p>
             <table border="1" cellspacing="0" cellpadding="5">
               <tr><th>Example</th><th>Behavior</th></tr>
               <tr><td><code>Stations[3].PressA_Force[0]{{11}}</code></td>
@@ -343,23 +569,16 @@ class HelpDialog(QDialog):
               <tr><td><code>Stations[0]{{6}}.PartID; Stations[0]{{6}}.Status</code></td>
                   <td>Multi-tag batch (semicolon or newline separated in Multi-Tag mode).</td></tr>
             </table>
-            <p><i>Note:</i> Native <code>pycomm3</code> only allows a single trailing
-            <code>{{length}}</code> on a request. This tool transparently expands mid-path ranges
-            into minimal batched <code>pycomm3</code> requests automatically.</p>
 
-            <h3>Output Layouts</h3>
+            <h3>Output Layouts &amp; Formats</h3>
             <ul>
               <li><b>Wide:</b> One row per outer index, one column per field or nested element.</li>
-              <li><b>Compact Wide:</b> Same rows, collapsing nested scalar arrays (e.g.
-                  <code>PressA_Force[0..10]</code>) into a single comma-separated cell.</li>
+              <li><b>Compact Wide:</b> Collapses nested scalar arrays into comma-separated cells.</li>
               <li><b>Multi-Index (Long):</b> Explodes nested/multi-index arrays into tidy rows
-                  with explicit index columns (ideal for pivot tables, pandas, or plotting).</li>
-            </ul>
-
-            <h3>File Naming &amp; Formats</h3>
-            <ul>
+                  with explicit index columns.</li>
               <li>Supports <b>CSV (UTF-8-SIG)</b>, <b>Excel (.xlsx)</b> (preserves leading zeros),
-                  and <b>JSON</b> (preserves raw nested types and metadata).</li>
+                  and <b>JSON</b>. Changing Layout or Round Floats after a single <b>Read</b>
+                  updates the preview table immediately.</li>
               <li>Existing files are never overwritten. Formatted files and <code>_raw.csv</code>
                   share the exact same revision number (<code>_1</code>, <code>_2</code>) or
                   timestamp when <b>Timestamp Filenames</b> is enabled.</li>
@@ -396,7 +615,6 @@ class TagBrowserDialog(QDialog):
 
         root = QVBoxLayout(self)
 
-        # Search and scope filter bar
         filter_bar = QHBoxLayout()
         self.search_input = QLineEdit(self)
         self.search_input.setPlaceholderText("Search tags by name or data type...")
@@ -413,7 +631,6 @@ class TagBrowserDialog(QDialog):
 
         splitter = QSplitter(Qt.Vertical, self)
 
-        # Tag list table
         self.tag_table = QTableWidget(0, 4, self)
         self.tag_table.setHorizontalHeaderLabels(["Tag Name", "Data Type", "Dimensions", "Scope"])
         self.tag_table.setSelectionBehavior(QAbstractItemView.SelectRows)
@@ -427,7 +644,6 @@ class TagBrowserDialog(QDialog):
         self.tag_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeToContents)
         splitter.addWidget(self.tag_table)
 
-        # Member inspector panel
         member_box = QGroupBox("UDT / Structure Members (select a member for nested queries)")
         member_layout = QVBoxLayout(member_box)
         self.member_table = QTableWidget(0, 3, self)
@@ -444,7 +660,6 @@ class TagBrowserDialog(QDialog):
         splitter.setSizes([250, 250])
         root.addWidget(splitter, 1)
 
-        # Selection preview + action buttons
         self.preview_label = QLabel("Select a tag to insert.", self)
         self.preview_label.setObjectName("mutedLabel")
         root.addWidget(self.preview_label)
@@ -656,20 +871,33 @@ class MainWindow(QMainWindow):
         self._poll_csv_path = ""
         self._poll_count = 0
         self._poll_snapshot: dict[str, Any] | None = None
+        self._poll_header: list[str] = []
+        self._poll_rows: list[list[Any]] = []
+        self._poll_raw_history: list[tuple[str, dict[str, Any]]] = []
+
+        self._last_batch: ReadBatchResult | None = None
+        self._last_read_tag_text = ""
 
         self._connected_tags: dict[str, Any] = {}
         self._connected_data_types: dict[str, Any] = {}
         self._connected_info: dict[str, Any] = {}
         self._connected_is_demo = False
+        self._connected_identity_name: str | None = None
         self._last_exported_path = ""
         self._last_raw_path = ""
         self._presets: dict[str, str] = {}
+        self._ip_identities: dict[str, str] = {}
+        self._recent_ips: list[str] = []
+
+        self._chart_popout: LiveChartPopoutWindow | None = None
+        self._is_chart_popped_out = False
 
         self._poll_timer = QTimer(self)
         self._poll_timer.timeout.connect(self._on_poll_tick)
 
         self.setWindowTitle(f"Tag Reader Tool v{__version__}")
-        self.setMinimumSize(780, 680)
+        self.setMinimumSize(940, 780)
+        self.resize(1040, 860)
 
         self._build_menus()
         self._build_ui()
@@ -685,6 +913,7 @@ class MainWindow(QMainWindow):
 
         # File menu
         file_menu = mb.addMenu("&File")
+        self.manage_identities_action = QAction("Manage PLC Identities...", self)
         self.open_folder_action = QAction("Open Save Folder", self)
         self.open_folder_action.setShortcut(QKeySequence("Ctrl+O"))
         self.open_last_file_action = QAction("Open Last Exported File", self)
@@ -694,6 +923,8 @@ class MainWindow(QMainWindow):
         self.exit_action = QAction("Exit", self)
         self.exit_action.setShortcut(QKeySequence("Ctrl+Q"))
 
+        file_menu.addAction(self.manage_identities_action)
+        file_menu.addSeparator()
         file_menu.addAction(self.open_folder_action)
         file_menu.addAction(self.open_last_file_action)
         file_menu.addSeparator()
@@ -772,6 +1003,7 @@ class MainWindow(QMainWindow):
 
         # ── Group 1: PLC Connection ────────────────────────────────────────
         conn_group = QGroupBox("PLC Connection", central)
+        conn_group.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
         conn_v = QVBoxLayout(conn_group)
         conn_v.setSpacing(6)
 
@@ -780,15 +1012,25 @@ class MainWindow(QMainWindow):
         self.ip_combo = QComboBox(conn_group)
         self.ip_combo.setEditable(True)
         self.ip_combo.setInsertPolicy(QComboBox.NoInsert)
+        self.ip_combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.ip_combo.lineEdit().setPlaceholderText(
-            "e.g. 192.168.1.10, 192.168.1.10/2, or sim://demo"
+            "e.g. CompanyX, 192.168.1.10/2, or sim://demo"
         )
         self.ip_combo.lineEdit().setClearButtonEnabled(True)
         self.ip_combo.setToolTip(
-            "Accepts an IP address (slot 0), IP/slot (e.g. 192.168.1.10/2), "
-            "a full CIP path, or sim://demo for offline testing."
+            "Accepts a saved identity name (e.g. CompanyX), an IP/slot path "
+            "(e.g. 192.168.1.10/2), or sim://demo for offline testing."
         )
+        self.ip_completer_model = QStringListModel(self)
+        self.ip_completer = QCompleter(self.ip_completer_model, self)
+        self.ip_completer.setCaseSensitivity(Qt.CaseInsensitive)
+        self.ip_completer.setFilterMode(Qt.MatchContains)
+        self.ip_combo.lineEdit().setCompleter(self.ip_completer)
         conn_row.addWidget(self.ip_combo, 1)
+
+        self.identities_btn = QPushButton("Identities...", conn_group)
+        self.identities_btn.setToolTip("Manage named PLC IP addresses (e.g. CompanyX).")
+        conn_row.addWidget(self.identities_btn)
 
         conn_row.addWidget(QLabel("Timeout (s):"))
         self.timeout_spin = QSpinBox(conn_group)
@@ -815,14 +1057,24 @@ class MainWindow(QMainWindow):
 
         # ── Group 2: Tag Query ─────────────────────────────────────────────
         tag_group = QGroupBox("Tag Query", central)
+        tag_group.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
         tag_v = QVBoxLayout(tag_group)
         tag_v.setSpacing(6)
 
+        # Dedicated middle container keeps Tag(s): label and Multi-Tag button rock-steady
         tag_top_row = QHBoxLayout()
-        tag_top_row.addWidget(QLabel("Tag(s):"))
+        tag_label = QLabel("Tag(s):", tag_group)
+        tag_label.setContentsMargins(0, 5, 0, 0)
+        tag_top_row.addWidget(tag_label, 0, Qt.AlignTop)
+
+        tag_input_stack = QVBoxLayout()
+        tag_input_stack.setContentsMargins(0, 0, 0, 0)
+        tag_input_stack.setSpacing(0)
+
         self.tag_combo = QComboBox(tag_group)
         self.tag_combo.setEditable(True)
         self.tag_combo.setInsertPolicy(QComboBox.NoInsert)
+        self.tag_combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.tag_combo.lineEdit().setPlaceholderText(
             "e.g. Stations[3].PressA_Force[0]{11} or Stations[0]{5}.PressA_Force[0]{11}"
         )
@@ -832,22 +1084,25 @@ class MainWindow(QMainWindow):
         self.tag_completer.setCaseSensitivity(Qt.CaseInsensitive)
         self.tag_completer.setFilterMode(Qt.MatchContains)
         self.tag_combo.lineEdit().setCompleter(self.tag_completer)
-        tag_top_row.addWidget(self.tag_combo, 1)
-
-        self.multi_tag_toggle = QPushButton("Multi-Tag", tag_group)
-        self.multi_tag_toggle.setCheckable(True)
-        self.multi_tag_toggle.setToolTip("Switch to a multi-line box for batch tag lists.")
-        tag_top_row.addWidget(self.multi_tag_toggle)
-        tag_v.addLayout(tag_top_row)
+        tag_input_stack.addWidget(self.tag_combo)
 
         self.multi_tag_edit = QPlainTextEdit(tag_group)
         self.multi_tag_edit.setPlaceholderText(
             "Enter one tag query per line (or separate with ';')...\n"
             "Example:\nStations[0]{6}.PartID\nStations[0]{6}.Status\nStations[0]{6}.RejectCode"
         )
-        self.multi_tag_edit.setFixedHeight(78)
+        self.multi_tag_edit.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.multi_tag_edit.setFixedHeight(68)
         self.multi_tag_edit.setVisible(False)
-        tag_v.addWidget(self.multi_tag_edit)
+        tag_input_stack.addWidget(self.multi_tag_edit)
+
+        tag_top_row.addLayout(tag_input_stack, 1)
+
+        self.multi_tag_toggle = QPushButton("Multi-Tag", tag_group)
+        self.multi_tag_toggle.setCheckable(True)
+        self.multi_tag_toggle.setToolTip("Switch to a multi-line box for pasting vertical tag lists.")
+        tag_top_row.addWidget(self.multi_tag_toggle, 0, Qt.AlignTop)
+        tag_v.addLayout(tag_top_row)
 
         self.query_hint_label = QLabel("", tag_group)
         self.query_hint_label.setObjectName("mutedLabel")
@@ -869,6 +1124,7 @@ class MainWindow(QMainWindow):
 
         # ── Group 3: Output & Export ───────────────────────────────────────
         out_group = QGroupBox("Output && Export", central)
+        out_group.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
         out_form = QFormLayout(out_group)
         out_form.setSpacing(6)
         out_form.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
@@ -919,33 +1175,51 @@ class MainWindow(QMainWindow):
 
         # ── Action Bar ─────────────────────────────────────────────────────
         action_bar = QHBoxLayout()
-        self.read_export_btn = QPushButton("Read && Export", central)
-        self.read_export_btn.setObjectName("primaryButton")
-        self.read_export_btn.setToolTip("Shortcut: Ctrl+Enter")
+        self.read_btn = QPushButton("Read", central)
+        self.read_btn.setObjectName("primaryButton")
+        self.read_btn.setToolTip("Read tag(s) into preview without exporting. (Enter / Ctrl+Enter)")
 
-        self.preview_btn = QPushButton("Preview Only", central)
+        self.read_export_btn = QPushButton("Read && Export", central)
+        self.read_export_btn.setToolTip("Read tag(s) and export immediately. (Ctrl+Shift+Enter)")
+
+        self.export_btn = QPushButton("Export", central)
+        self.export_btn.setEnabled(False)
+        self.export_btn.setToolTip("Export currently loaded table/poll data without re-reading. (Ctrl+S)")
+
         self.poll_btn = QPushButton("Start Polling", central)
         self.poll_interval_spin = QSpinBox(central)
         self.poll_interval_spin.setRange(1, 3600)
         self.poll_interval_spin.setValue(5)
         self.poll_interval_spin.setSuffix(" s")
-        self.poll_interval_spin.setToolTip("Interval between rolling CSV snapshots.")
+        self.poll_interval_spin.setToolTip("Interval between poll reads.")
+
+        self.poll_live_chart_checkbox = QCheckBox("Live Chart", central)
+        self.poll_live_chart_checkbox.setChecked(True)
+        self.poll_live_chart_checkbox.setToolTip("Plot numeric/boolean values on the Live Chart tab while polling.")
+
+        self.poll_auto_save_checkbox = QCheckBox("Auto-save CSV", central)
+        self.poll_auto_save_checkbox.setChecked(False)
+        self.poll_auto_save_checkbox.setToolTip("When checked, stream each poll sample directly to a rolling CSV file.")
 
         self.cancel_btn = QPushButton("Cancel", central)
         self.cancel_btn.setEnabled(False)
 
+        action_bar.addWidget(self.read_btn)
         action_bar.addWidget(self.read_export_btn)
-        action_bar.addWidget(self.preview_btn)
+        action_bar.addWidget(self.export_btn)
         action_bar.addSpacing(12)
         action_bar.addWidget(self.poll_btn)
         action_bar.addWidget(QLabel("every"))
         action_bar.addWidget(self.poll_interval_spin)
+        action_bar.addWidget(self.poll_live_chart_checkbox)
+        action_bar.addWidget(self.poll_auto_save_checkbox)
         action_bar.addStretch()
         action_bar.addWidget(self.cancel_btn)
         root.addLayout(action_bar)
 
-        # ── Group 4: Data Preview ──────────────────────────────────────────
+        # ── Group 4: Data Preview (Tabbed: Table | Live Chart) ─────────────
         preview_group = QGroupBox("Data Preview", central)
+        preview_group.setMinimumHeight(290)
         preview_v = QVBoxLayout(preview_group)
         preview_v.setSpacing(6)
 
@@ -961,22 +1235,57 @@ class MainWindow(QMainWindow):
         summary_row.addWidget(self.open_export_folder_btn)
         preview_v.addLayout(summary_row)
 
+        self.preview_tabs = QTabWidget(preview_group)
+
+        # Tab 0: Table
         self.table_model = PreviewTableModel(self)
-        self.preview_table = QTableView(preview_group)
+        self.preview_table = QTableView(self.preview_tabs)
         self.preview_table.setModel(self.table_model)
         self.preview_table.setAlternatingRowColors(True)
         self.preview_table.setSelectionBehavior(QAbstractItemView.SelectItems)
         self.preview_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.preview_table.horizontalHeader().setStretchLastSection(False)
         self.preview_table.verticalHeader().setDefaultSectionSize(24)
-        preview_v.addWidget(self.preview_table, 1)
+        self.preview_tabs.addTab(self.preview_table, "Table")
+
+        # Tab 1: Live Chart (with pop-out placeholder)
+        self._chart_tab_container = QWidget(self.preview_tabs)
+        self._chart_tab_layout = QVBoxLayout(self._chart_tab_container)
+        self._chart_tab_layout.setContentsMargins(6, 6, 6, 6)
+
+        self.live_chart_widget = LiveChartWidget(self._chart_tab_container)
+        self._chart_tab_layout.addWidget(self.live_chart_widget, 1)
+
+        self._chart_popped_placeholder = QWidget(self._chart_tab_container)
+        ph_layout = QVBoxLayout(self._chart_popped_placeholder)
+        ph_layout.addStretch()
+        ph_label = QLabel("Live Chart is open in a separate window.", self._chart_popped_placeholder)
+        ph_label.setAlignment(Qt.AlignCenter)
+        ph_label.setObjectName("mutedLabel")
+        self.bring_chart_back_btn = QPushButton("Bring Chart Back", self._chart_popped_placeholder)
+        ph_btn_row = QHBoxLayout()
+        ph_btn_row.addStretch()
+        ph_btn_row.addWidget(self.bring_chart_back_btn)
+        ph_btn_row.addStretch()
+        ph_layout.addWidget(ph_label)
+        ph_layout.addLayout(ph_btn_row)
+        ph_layout.addStretch()
+        self._chart_popped_placeholder.setVisible(False)
+        self._chart_tab_layout.addWidget(self._chart_popped_placeholder, 1)
+
+        self.preview_tabs.addTab(self._chart_tab_container, "Live Chart")
+        preview_v.addWidget(self.preview_tabs, 1)
         root.addWidget(preview_group, 1)
 
         self.setCentralWidget(central)
 
         # Keyboard shortcuts
-        self._shortcut_run = QShortcut(QKeySequence("Ctrl+Return"), self)
-        self._shortcut_run.activated.connect(lambda: self._start_read(mode="export"))
+        self._shortcut_read = QShortcut(QKeySequence("Ctrl+Return"), self)
+        self._shortcut_read.activated.connect(lambda: self._start_read(mode="read"))
+        self._shortcut_read_export = QShortcut(QKeySequence("Ctrl+Shift+Return"), self)
+        self._shortcut_read_export.activated.connect(lambda: self._start_read(mode="export"))
+        self._shortcut_export = QShortcut(QKeySequence("Ctrl+S"), self)
+        self._shortcut_export.activated.connect(self._export_current_data)
         self._shortcut_copy = QShortcut(QKeySequence.Copy, self.preview_table)
         self._shortcut_copy.activated.connect(self._copy_table_selection)
 
@@ -1008,6 +1317,7 @@ class MainWindow(QMainWindow):
 
     def _connect_signals(self) -> None:
         # Menus
+        self.manage_identities_action.triggered.connect(self._open_identities_dialog)
         self.open_folder_action.triggered.connect(self._open_current_save_folder)
         self.open_last_file_action.triggered.connect(self._open_last_file)
         self.save_preset_action.triggered.connect(self._save_preset)
@@ -1023,12 +1333,15 @@ class MainWindow(QMainWindow):
         self.about_action.triggered.connect(self._show_about)
 
         # Controls
+        self.identities_btn.clicked.connect(self._open_identities_dialog)
         self.connect_btn.clicked.connect(self._on_connect_clicked)
         self.browse_tags_btn.clicked.connect(self._open_tag_browser)
-        self.ip_combo.lineEdit().returnPressed.connect(lambda: self._start_read(mode="export"))
-        self.tag_combo.lineEdit().returnPressed.connect(lambda: self._start_read(mode="export"))
-        self.file_name_input.returnPressed.connect(lambda: self._start_read(mode="export"))
-        self.csv_save_path_input.returnPressed.connect(lambda: self._start_read(mode="export"))
+
+        # Enter always triggers Read (never accidental export)
+        self.ip_combo.lineEdit().returnPressed.connect(lambda: self._start_read(mode="read"))
+        self.tag_combo.lineEdit().returnPressed.connect(lambda: self._start_read(mode="read"))
+        self.file_name_input.returnPressed.connect(lambda: self._start_read(mode="read"))
+        self.csv_save_path_input.returnPressed.connect(lambda: self._start_read(mode="read"))
 
         self.tag_combo.editTextChanged.connect(lambda _t: self._update_query_hint())
         self.multi_tag_edit.textChanged.connect(self._update_query_hint)
@@ -1041,27 +1354,115 @@ class MainWindow(QMainWindow):
         self.browse_folder_btn.clicked.connect(self._browse_save_folder)
         self.open_folder_btn.clicked.connect(self._open_current_save_folder)
 
-        self.layout_combo.currentIndexChanged.connect(lambda _i: self._persist_options())
+        self.layout_combo.currentIndexChanged.connect(self._on_layout_changed)
         self.format_combo.currentIndexChanged.connect(lambda _i: self._persist_options())
         self.raw_csv_checkbox.toggled.connect(self._persist_options)
         self.timeout_spin.valueChanged.connect(lambda _v: self._persist_options())
+        self.poll_live_chart_checkbox.toggled.connect(self._persist_options)
+        self.poll_auto_save_checkbox.toggled.connect(self._persist_options)
 
+        self.read_btn.clicked.connect(lambda: self._start_read(mode="read"))
         self.read_export_btn.clicked.connect(lambda: self._start_read(mode="export"))
-        self.preview_btn.clicked.connect(lambda: self._start_read(mode="preview"))
+        self.export_btn.clicked.connect(self._export_current_data)
         self.poll_btn.clicked.connect(self._toggle_polling)
         self.cancel_btn.clicked.connect(self._cancel_active_operation)
 
         self.open_file_btn.clicked.connect(self._open_last_file)
         self.open_export_folder_btn.clicked.connect(self._open_last_export_folder)
 
+        self.live_chart_widget.popout_requested.connect(self._toggle_chart_popout)
+        self.bring_chart_back_btn.clicked.connect(self._dock_chart_back)
+
+    # ── PLC Identities ─────────────────────────────────────────────────────
+
+    @staticmethod
+    def _format_identity_entry(name: str, ip: str) -> str:
+        return f"{name} ({ip})"
+
+    def _resolve_ip_input(self, raw_text: str) -> tuple[str, str | None]:
+        """Resolve an identity name, formatted 'Name (ip)', or raw IP to (ip, name)."""
+        cleaned = raw_text.strip()
+        if not cleaned:
+            return "", None
+
+        # Exact identity name match (case-insensitive)
+        for name, ip in self._ip_identities.items():
+            if name.lower() == cleaned.lower():
+                return ip, name
+
+        # Formatted dropdown label "Name (ip)"
+        match = _IDENTITY_ENTRY_RE.match(cleaned)
+        if match:
+            cand_name = match.group(1).strip()
+            cand_ip = match.group(2).strip()
+            for name, ip in self._ip_identities.items():
+                if name.lower() == cand_name.lower() and ip == cand_ip:
+                    return ip, name
+
+        # Raw IP matching a saved identity value
+        for name, ip in self._ip_identities.items():
+            if ip.lower() == cleaned.lower():
+                return ip, name
+
+        return cleaned, None
+
+    def _refresh_ip_combo(self, keep_text: str | None = None) -> None:
+        current = self.ip_combo.currentText() if keep_text is None else keep_text
+        items: list[str] = []
+        identity_ips_lower = {ip.lower() for ip in self._ip_identities.values()}
+        completer_entries: list[str] = []
+
+        for name in sorted(self._ip_identities.keys(), key=str.lower):
+            ip = self._ip_identities[name]
+            formatted = self._format_identity_entry(name, ip)
+            items.append(formatted)
+            completer_entries.extend([name, formatted, ip])
+
+        for ip in self._recent_ips:
+            if ip.lower() not in identity_ips_lower:
+                items.append(ip)
+                completer_entries.append(ip)
+
+        self.ip_combo.blockSignals(True)
+        self.ip_combo.clear()
+        self.ip_combo.addItems(items[: MAX_RECENT_ITEMS + len(self._ip_identities)])
+        self.ip_combo.setEditText(current)
+        self.ip_combo.blockSignals(False)
+
+        self.ip_completer_model.setStringList(completer_entries)
+
+    def _open_identities_dialog(self) -> None:
+        raw_ip, _ = self._resolve_ip_input(self.ip_combo.currentText())
+        dlg = PlcIdentitiesDialog(self._ip_identities, initial_ip=raw_ip, parent=self)
+        dlg.exec()
+        self._ip_identities = dlg.identities
+        if dlg.selected_identity_name and dlg.selected_identity_name in self._ip_identities:
+            chosen = dlg.selected_identity_name
+            display = self._format_identity_entry(chosen, self._ip_identities[chosen])
+            self._refresh_ip_combo(keep_text=display)
+            self.status_label.setText(f"Selected PLC identity '{chosen}'.")
+        else:
+            self._refresh_ip_combo()
+        self._persist_options()
+
     # ── Settings Persistence ───────────────────────────────────────────────
 
     def _load_settings(self) -> None:
-        recent_ips = self._read_str_list("recent_ips")
+        try:
+            raw_ids = self.settings.value("plc_identities_json", "{}")
+            loaded_ids = json.loads(str(raw_ids))
+            if isinstance(loaded_ids, dict):
+                self._ip_identities = {str(k): str(v) for k, v in loaded_ids.items()}
+        except Exception:
+            self._ip_identities = {}
+
+        self._recent_ips = self._read_str_list("recent_ips")
         last_ip = str(self.settings.value("ip", "")).strip()
-        if last_ip and last_ip not in recent_ips:
-            recent_ips.insert(0, last_ip)
-        self._set_combo_items(self.ip_combo, recent_ips, last_ip)
+        if last_ip and last_ip not in self._recent_ips:
+            resolved_ip, matched_name = self._resolve_ip_input(last_ip)
+            if not matched_name and resolved_ip:
+                self._recent_ips.insert(0, resolved_ip)
+        self._refresh_ip_combo(keep_text=last_ip)
 
         recent_tags = self._read_str_list("recent_tags")
         last_tag = str(self.settings.value("tag", "")).strip()
@@ -1076,6 +1477,12 @@ class MainWindow(QMainWindow):
         self.poll_interval_spin.setValue(
             max(1, int(self.settings.value("poll_interval", 5, type=int)))
         )
+        self.poll_live_chart_checkbox.setChecked(
+            self.settings.value("poll_live_chart", True, type=bool)
+        )
+        self.poll_auto_save_checkbox.setChecked(
+            self.settings.value("poll_auto_save", False, type=bool)
+        )
 
         # Backwards-compatible migration from legacy compact_wide bool
         saved_layout = self.settings.value("layout", None)
@@ -1084,7 +1491,9 @@ class MainWindow(QMainWindow):
             saved_layout = "compact" if legacy_compact else "wide"
         idx = self.layout_combo.findData(str(saved_layout))
         if idx >= 0:
+            self.layout_combo.blockSignals(True)
             self.layout_combo.setCurrentIndex(idx)
+            self.layout_combo.blockSignals(False)
 
         saved_ext = str(self.settings.value("export_ext", ".csv"))
         f_idx = self.format_combo.findData(saved_ext)
@@ -1115,8 +1524,10 @@ class MainWindow(QMainWindow):
             theme = "dark"
         self._theme_actions[theme].setChecked(True)
         app = QApplication.instance()
+        is_dark = True
         if app is not None:
-            apply_theme(app, theme)
+            is_dark = apply_theme(app, theme)
+        self.live_chart_widget.apply_theme(is_dark)
 
         debug_log = self.settings.value("debug_log", False, type=bool)
         self.debug_log_action.blockSignals(True)
@@ -1125,7 +1536,6 @@ class MainWindow(QMainWindow):
         if debug_log:
             set_debug_logging(True)
 
-        # Load saved presets
         try:
             raw_presets = self.settings.value("presets_json", "{}")
             loaded = json.loads(str(raw_presets))
@@ -1167,6 +1577,23 @@ class MainWindow(QMainWindow):
         self._set_combo_items(combo, items, cleaned)
         self.settings.setValue(key, items)
 
+    def _add_recent_ip(self, resolved_ip: str, identity_name: str | None) -> None:
+        cleaned = resolved_ip.strip()
+        if not cleaned:
+            return
+        self._recent_ips = [cleaned] + [
+            ip for ip in self._recent_ips if ip.lower() != cleaned.lower()
+        ]
+        self._recent_ips = self._recent_ips[:MAX_RECENT_ITEMS]
+        self.settings.setValue("recent_ips", self._recent_ips)
+
+        display = (
+            self._format_identity_entry(identity_name, cleaned)
+            if identity_name
+            else cleaned
+        )
+        self._refresh_ip_combo(keep_text=display)
+
     def _current_round_digits(self) -> int | None:
         checked = self.round_group.checkedAction()
         return checked.data() if checked else None
@@ -1186,10 +1613,13 @@ class MainWindow(QMainWindow):
         self.settings.setValue("debug_log", self.debug_log_action.isChecked())
         self.settings.setValue("timeout", self.timeout_spin.value())
         self.settings.setValue("poll_interval", self.poll_interval_spin.value())
+        self.settings.setValue("poll_live_chart", self.poll_live_chart_checkbox.isChecked())
+        self.settings.setValue("poll_auto_save", self.poll_auto_save_checkbox.isChecked())
         rd = self._current_round_digits()
         self.settings.setValue("round_digits", -1 if rd is None else rd)
         self.settings.setValue("theme", self._current_theme())
         self.settings.setValue("presets_json", json.dumps(self._presets))
+        self.settings.setValue("plc_identities_json", json.dumps(self._ip_identities))
         self.settings.sync()
 
     def _save_all_state(self) -> None:
@@ -1208,7 +1638,7 @@ class MainWindow(QMainWindow):
         return self.tag_combo.currentText()
 
     def _set_tag_text(self, text: str) -> None:
-        if "\n" in text or ";" in text:
+        if "\n" in text:
             self.multi_tag_toggle.setChecked(True)
             self.multi_tag_edit.setPlainText(text)
         else:
@@ -1224,12 +1654,14 @@ class MainWindow(QMainWindow):
                 self.multi_tag_edit.setPlainText(current)
             self.tag_combo.setVisible(False)
             self.multi_tag_edit.setVisible(True)
+            self.multi_tag_edit.setFocus()
         else:
             parts = split_tag_inputs(self.multi_tag_edit.toPlainText())
             if parts:
                 self.tag_combo.setEditText("; ".join(parts) if len(parts) > 1 else parts[0])
             self.multi_tag_edit.setVisible(False)
             self.tag_combo.setVisible(True)
+            self.tag_combo.setFocus()
         self._update_query_hint()
 
     def _update_query_hint(self) -> None:
@@ -1263,18 +1695,49 @@ class MainWindow(QMainWindow):
     def _on_demo_checkbox_toggled(self, checked: bool) -> None:
         self.demo_mode_action.setChecked(checked)
 
+    def _on_layout_changed(self, _index: int) -> None:
+        self._persist_options()
+        self._reformat_current_preview()
+
     def _set_round_digits(self, digits: int | None) -> None:
         if digits in self._round_actions:
             self._round_actions[digits].setChecked(True)
         self._persist_options()
         self._update_badges()
+        self._reformat_current_preview()
+
+    def _reformat_current_preview(self) -> None:
+        if self._last_batch is None or self._is_polling:
+            return
+        header, rows = format_table(
+            self._last_batch.raw_data,
+            layout=str(self.layout_combo.currentData() or "wide"),
+            expanded_queries=self._last_batch.expanded_queries,
+            round_digits=self._current_round_digits(),
+        )
+        self._populate_table(header, rows)
+        row_count, col_count = len(rows), len(header)
+        self.preview_summary_label.setText(
+            f"{row_count} row{'' if row_count == 1 else 's'} × "
+            f"{col_count} column{'' if col_count == 1 else 's'} • "
+            f"{self._last_batch.elapsed_sec:.2f}s • Ready to export"
+        )
+
+    def _populate_table(self, header: list[str], rows: list[list[Any]]) -> None:
+        self.table_model.set_data(header, rows)
+        if header and len(header) <= 25:
+            self.preview_table.resizeColumnsToContents()
+        elif header:
+            for c in range(min(len(header), 25)):
+                self.preview_table.setColumnWidth(c, 120)
 
     def _set_theme(self, mode: str) -> None:
         if mode in self._theme_actions:
             self._theme_actions[mode].setChecked(True)
         app = QApplication.instance()
         if app is not None:
-            apply_theme(app, mode)
+            is_dark = apply_theme(app, mode)
+            self.live_chart_widget.apply_theme(is_dark)
         self._persist_options()
 
     def _on_debug_log_toggled(self, enabled: bool) -> None:
@@ -1347,6 +1810,51 @@ class MainWindow(QMainWindow):
             lines.append("\t".join(cols))
         QApplication.clipboard().setText("\n".join(lines))
 
+    # ── Live Chart Pop-Out / Dock ──────────────────────────────────────────
+
+    def _toggle_chart_popout(self) -> None:
+        if self._is_chart_popped_out:
+            self._dock_chart_back()
+        else:
+            self._pop_out_chart()
+
+    def _pop_out_chart(self) -> None:
+        if self._is_chart_popped_out:
+            return
+        self._is_chart_popped_out = True
+        self._chart_tab_layout.removeWidget(self.live_chart_widget)
+
+        popout = LiveChartPopoutWindow(self)
+        popout.dock_requested.connect(self._dock_chart_back)
+        popout.container_layout.addWidget(self.live_chart_widget, 1)
+        self.live_chart_widget.set_popped_out(True)
+        self.live_chart_widget.setVisible(True)
+        self._chart_popped_placeholder.setVisible(True)
+        self._chart_popout = popout
+        popout.show()
+        popout.raise_()
+
+    def _dock_chart_back(self) -> None:
+        if not self._is_chart_popped_out:
+            return
+        self._is_chart_popped_out = False
+        popout = self._chart_popout
+        self._chart_popout = None
+
+        if popout is not None:
+            popout.container_layout.removeWidget(self.live_chart_widget)
+
+        self._chart_popped_placeholder.setVisible(False)
+        self._chart_tab_layout.insertWidget(0, self.live_chart_widget, 1)
+        self.live_chart_widget.set_popped_out(False)
+        self.live_chart_widget.setVisible(True)
+
+        if popout is not None:
+            popout.force_close()
+            popout.deleteLater()
+
+        self.preview_tabs.setCurrentWidget(self._chart_tab_container)
+
     # ── Presets ────────────────────────────────────────────────────────────
 
     def _refresh_preset_combo(self) -> None:
@@ -1392,6 +1900,9 @@ class MainWindow(QMainWindow):
 
     # ── Busy / Connection State ────────────────────────────────────────────
 
+    def _has_exportable_data(self) -> bool:
+        return bool(self._poll_rows or self._last_batch is not None)
+
     def _set_busy(self, busy: bool, status_text: str = "") -> None:
         self._is_busy = busy
         self.progress_bar.setVisible(busy)
@@ -1399,6 +1910,7 @@ class MainWindow(QMainWindow):
 
         lock_controls = busy
         self.ip_combo.setEnabled(not lock_controls)
+        self.identities_btn.setEnabled(not lock_controls)
         self.timeout_spin.setEnabled(not lock_controls)
         self.demo_checkbox.setEnabled(not lock_controls)
         self.connect_btn.setEnabled(not lock_controls)
@@ -1412,27 +1924,37 @@ class MainWindow(QMainWindow):
         self.layout_combo.setEnabled(not lock_controls)
         self.format_combo.setEnabled(not lock_controls)
         self.raw_csv_checkbox.setEnabled(not lock_controls)
+        self.read_btn.setEnabled(not lock_controls and not self._is_polling)
         self.read_export_btn.setEnabled(not lock_controls and not self._is_polling)
-        self.preview_btn.setEnabled(not lock_controls and not self._is_polling)
+        self.export_btn.setEnabled(not lock_controls and self._has_exportable_data())
         self.poll_interval_spin.setEnabled(not lock_controls and not self._is_polling)
+        self.poll_auto_save_checkbox.setEnabled(not lock_controls and not self._is_polling)
 
         if status_text:
             self.status_label.setText(status_text)
 
-    def _update_connection_ui(self, connected: bool, info: dict[str, Any] | None = None) -> None:
+    def _update_connection_ui(
+        self,
+        connected: bool,
+        info: dict[str, Any] | None = None,
+        identity_name: str | None = None,
+    ) -> None:
         if connected and info:
             self._connected_tags = info.get("tags", {})
             self._connected_data_types = info.get("data_types", {})
             self._connected_info = info.get("info", {})
             self._connected_is_demo = bool(info.get("is_demo", False))
+            self._connected_identity_name = identity_name
             plc_name = self._connected_info.get("name", "PLC")
             dev = self._connected_info.get("device_type", "Logix")
             rev = self._connected_info.get("revision", "?")
             ks = self._connected_info.get("keyswitch", "?")
             tag_count = len(self._connected_tags)
             mode_tag = " [DEMO]" if self._connected_is_demo else ""
+            id_prefix = f"{identity_name} ({info.get('path', '')}) — " if identity_name else ""
             self.conn_info_label.setText(
-                f"Connected{mode_tag}: {plc_name} ({dev}, Rev {rev}, {ks}) — {tag_count} tags loaded"
+                f"Connected{mode_tag}: {id_prefix}{plc_name} ({dev}, Rev {rev}, {ks}) — "
+                f"{tag_count} tags loaded"
             )
             self.connect_btn.setText("Disconnect")
             self.browse_tags_btn.setEnabled(not self._is_busy and tag_count > 0)
@@ -1442,6 +1964,7 @@ class MainWindow(QMainWindow):
             self._connected_data_types = {}
             self._connected_info = {}
             self._connected_is_demo = False
+            self._connected_identity_name = None
             self.conn_info_label.setText("Not connected (reads connect on demand).")
             self.connect_btn.setText("Connect")
             self.browse_tags_btn.setEnabled(False)
@@ -1464,19 +1987,20 @@ class MainWindow(QMainWindow):
             self.status_label.setText("Disconnected from PLC.")
             return
 
-        ip_path = self.ip_combo.currentText().strip()
+        ip_path, identity_name = self._resolve_ip_input(self.ip_combo.currentText())
         force_demo = self.demo_mode_action.isChecked()
         if not ip_path and force_demo:
             ip_path = DEMO_PATH
             self.ip_combo.setEditText(ip_path)
         if not ip_path:
             QMessageBox.critical(
-                self, "Input Error", "Enter a PLC IP/path, or enable Demo PLC."
+                self, "Input Error", "Enter a PLC IP/path, select an identity, or enable Demo PLC."
             )
             return
 
+        label = f"{identity_name} ({ip_path})" if identity_name else ip_path
         self._cancel_event = threading.Event()
-        self._set_busy(True, f"Connecting to {ip_path}...")
+        self._set_busy(True, f"Connecting to {label}...")
 
         worker = PlcConnectWorker(
             self.session,
@@ -1487,13 +2011,18 @@ class MainWindow(QMainWindow):
             parent=self,
         )
         worker.connect_completed.connect(
-            lambda ok, info, err: self._on_connect_finished(ok, info, err, ip_path)
+            lambda ok, info, err: self._on_connect_finished(ok, info, err, ip_path, identity_name)
         )
         self._track_worker(worker)
         worker.start()
 
     def _on_connect_finished(
-        self, ok: bool, info: Any, err: str, ip_path: str
+        self,
+        ok: bool,
+        info: Any,
+        err: str,
+        ip_path: str,
+        identity_name: str | None,
     ) -> None:
         cancelled = bool(self._cancel_event and self._cancel_event.is_set())
         self._cancel_event = None
@@ -1505,9 +2034,10 @@ class MainWindow(QMainWindow):
             return
 
         if ok and info:
-            self._add_recent(self.ip_combo, "recent_ips", ip_path)
-            self._update_connection_ui(True, info)
-            self.status_label.setText(f"Connected to {info['path']} ({len(info['tags'])} tags).")
+            self._add_recent_ip(ip_path, identity_name)
+            self._update_connection_ui(True, info, identity_name=identity_name)
+            label = f"{identity_name} ({info['path']})" if identity_name else info["path"]
+            self.status_label.setText(f"Connected to {label} ({len(info['tags'])} tags).")
         else:
             self._update_connection_ui(False)
             self.status_label.setText(f"Connection failed: {err}")
@@ -1528,13 +2058,13 @@ class MainWindow(QMainWindow):
 
     def _build_read_request(self, mode: str) -> dict[str, Any]:
         tag_text = self._get_tag_text().strip()
-        ip_path = self.ip_combo.currentText().strip()
+        ip_path, identity_name = self._resolve_ip_input(self.ip_combo.currentText())
         force_demo = self.demo_mode_action.isChecked()
+        auto_save = self.poll_auto_save_checkbox.isChecked() if mode == "poll" else False
 
         if not tag_text:
             raise ValueError("Tag name cannot be empty.")
 
-        # Validate query syntax eagerly before touching the PLC
         parts = split_tag_inputs(tag_text)
         if not parts:
             raise ValueError("Tag name cannot be empty.")
@@ -1549,18 +2079,19 @@ class MainWindow(QMainWindow):
             else:
                 raise ValueError("IP address / path cannot be empty (or enable Demo PLC).")
 
-        raw_file_name = self.file_name_input.text().strip()
-        default_name = parts[0] if len(parts) == 1 else f"{parts[0]}_batch"
-        file_name = sanitize_filename(raw_file_name if raw_file_name else default_name)
-
+        file_name = ""
         save_location = ""
-        if mode in ("export", "poll"):
+        if mode == "export" or (mode == "poll" and auto_save):
+            raw_file_name = self.file_name_input.text().strip()
+            default_name = parts[0] if len(parts) == 1 else f"{parts[0]}_batch"
+            file_name = sanitize_filename(raw_file_name if raw_file_name else default_name)
             save_location = resolve_save_location(self.csv_save_path_input.text())
 
         return {
             "mode": mode,
             "tag_text": tag_text,
             "ip_path": ip_path,
+            "identity_name": identity_name,
             "file_name": file_name,
             "save_location": save_location,
             "ext": str(self.format_combo.currentData() or ".csv"),
@@ -1571,11 +2102,12 @@ class MainWindow(QMainWindow):
             "init_program_tags": not self.skip_program_tags_action.isChecked(),
             "timeout": float(self.timeout_spin.value()),
             "force_demo": force_demo,
+            "auto_save": auto_save,
             "poll_path": self._poll_csv_path,
         }
 
-    def _start_read(self, mode: str = "export") -> None:
-        if self._is_busy:
+    def _start_read(self, mode: str = "read") -> None:
+        if self._is_busy or self._is_polling:
             return
         try:
             request = self._build_read_request(mode)
@@ -1597,9 +2129,8 @@ class MainWindow(QMainWindow):
 
     def _on_read_finished(self, ok: bool, payload: Any, err: str) -> None:
         self._cancel_event = None
-        self._set_busy(False)
-
         if not ok:
+            self._set_busy(False)
             if self._is_polling:
                 self._stop_polling(f"Polling stopped due to error: {err}")
             else:
@@ -1611,6 +2142,8 @@ class MainWindow(QMainWindow):
         batch: ReadBatchResult = payload["batch"]
         header: list[str] = payload["header"]
         rows: list[list[Any]] = payload["rows"]
+        timestamp_dt: datetime = payload["timestamp_dt"]
+        timestamp_str: str = payload["timestamp_str"]
         formatted_path: str = payload["formatted_path"]
         raw_path: str | None = payload["raw_path"]
         req: dict[str, Any] = payload["request"]
@@ -1624,52 +2157,204 @@ class MainWindow(QMainWindow):
                     timeout=req["timeout"],
                     force_demo=req["force_demo"],
                 )
-                self._update_connection_ui(True, info)
+                self._update_connection_ui(True, info, identity_name=req.get("identity_name"))
             except Exception:
                 pass
 
-        # Save recent history using the snapshot actually read
-        self._add_recent(self.ip_combo, "recent_ips", req["ip_path"])
+        self._add_recent_ip(req["ip_path"], req.get("identity_name"))
         if "\n" not in req["tag_text"]:
             self._add_recent(self.tag_combo, "recent_tags", req["tag_text"])
-        self._save_all_state()
+        self._last_read_tag_text = req["tag_text"]
 
-        # Populate preview table
-        self.table_model.set_data(header, rows)
-        if header and len(header) <= 25:
-            self.preview_table.resizeColumnsToContents()
-        elif header:
-            for c in range(min(len(header), 25)):
-                self.preview_table.setColumnWidth(c, 120)
+        if req["mode"] == "poll":
+            self._last_batch = None
+            ts_header = ["timestamp"] + header
+            ts_rows = [[timestamp_str] + r for r in rows]
 
-        row_count = len(rows)
-        col_count = len(header)
-        summary = f"{row_count} row{'' if row_count == 1 else 's'} × {col_count} column{'' if col_count == 1 else 's'} • {batch.elapsed_sec:.2f}s"
-
-        if formatted_path:
-            self._last_exported_path = formatted_path
-            self._last_raw_path = raw_path or ""
-            self.open_last_file_action.setEnabled(True)
-            self.open_file_btn.setEnabled(True)
-            self.open_export_folder_btn.setEnabled(True)
-
-            if req["mode"] == "poll":
-                self._poll_count += 1
-                summary += f" • Poll #{self._poll_count} appended to {os.path.basename(formatted_path)}"
-                self.preview_summary_label.setText(summary)
-                self.status_label.setText(
-                    f"Polling active — saved sample #{self._poll_count} to {os.path.basename(formatted_path)}"
-                )
+            if self._poll_count == 0 or ts_header != self._poll_header:
+                self._poll_header = ts_header
+                self._poll_rows = list(ts_rows)
+                self._poll_raw_history = [(timestamp_str, batch.raw_data)]
+                self._populate_table(ts_header, ts_rows)
             else:
+                self._poll_rows.extend(ts_rows)
+                self._poll_raw_history.append((timestamp_str, batch.raw_data))
+                if len(self._poll_rows) > _MAX_POLL_ROWS:
+                    overflow = len(self._poll_rows) - _MAX_POLL_ROWS
+                    self._poll_rows = self._poll_rows[overflow:]
+                    self._poll_raw_history = self._poll_raw_history[-_MAX_POLL_ROWS:]
+                    self.table_model.set_data(self._poll_header, self._poll_rows)
+                else:
+                    self.table_model.append_rows(ts_rows)
+                self.preview_table.scrollToBottom()
+
+            self._poll_count += 1
+
+            if self.poll_live_chart_checkbox.isChecked():
+                self.live_chart_widget.add_sample(
+                    timestamp_dt, batch.raw_data, round_digits=req["round_digits"]
+                )
+
+            if formatted_path:
+                self._last_exported_path = formatted_path
+                self._last_raw_path = ""
+                self.open_last_file_action.setEnabled(True)
+                self.open_file_btn.setEnabled(True)
+                self.open_export_folder_btn.setEnabled(True)
+                save_note = f" • Auto-saved: {os.path.basename(formatted_path)}"
+            else:
+                save_note = " • In memory (click Export to save)"
+
+            total_rows = len(self._poll_rows)
+            self.preview_summary_label.setText(
+                f"Poll #{self._poll_count} • {total_rows} row{'' if total_rows == 1 else 's'} × "
+                f"{len(self._poll_header)} cols • {batch.elapsed_sec:.2f}s{save_note}"
+            )
+            self.status_label.setText(
+                f"Polling active — sample #{self._poll_count} ({total_rows} rows)"
+            )
+        else:
+            # Single Read or Read & Export replaces any previous poll history
+            self._poll_header = []
+            self._poll_rows = []
+            self._poll_raw_history = []
+            self._poll_count = 0
+            self._last_batch = batch
+            self._populate_table(header, rows)
+
+            row_count = len(rows)
+            col_count = len(header)
+            summary = (
+                f"{row_count} row{'' if row_count == 1 else 's'} × "
+                f"{col_count} column{'' if col_count == 1 else 's'} • {batch.elapsed_sec:.2f}s"
+            )
+
+            if formatted_path:
+                self._last_exported_path = formatted_path
+                self._last_raw_path = raw_path or ""
+                self.open_last_file_action.setEnabled(True)
+                self.open_file_btn.setEnabled(True)
+                self.open_export_folder_btn.setEnabled(True)
                 base = os.path.basename(formatted_path)
                 raw_note = f" (+ {os.path.basename(raw_path)})" if raw_path else ""
                 summary += f" • Saved: {base}{raw_note}"
-                self.preview_summary_label.setText(summary)
                 self.status_label.setText(f"Saved {base}{raw_note} in {batch.elapsed_sec:.2f}s.")
-        else:
-            summary += " • Preview only (not saved)"
+            else:
+                summary += " • Loaded (not exported)"
+                self.status_label.setText(f"Read completed in {batch.elapsed_sec:.2f}s (not exported).")
+
             self.preview_summary_label.setText(summary)
-            self.status_label.setText(f"Preview loaded in {batch.elapsed_sec:.2f}s.")
+
+        self._save_all_state()
+        self._set_busy(False)
+
+    def _export_current_data(self) -> None:
+        if self._is_busy or not self._has_exportable_data():
+            if not self._is_busy:
+                QMessageBox.information(
+                    self, "Export", "Nothing to export yet — click Read or Start Polling first."
+                )
+            return
+
+        try:
+            parts = split_tag_inputs(self._last_read_tag_text or self._get_tag_text())
+            default_base = parts[0] if parts else "tag_export"
+            if self._poll_rows:
+                default_base = f"{default_base}_poll"
+            elif len(parts) > 1:
+                default_base = f"{default_base}_batch"
+
+            raw_file_name = self.file_name_input.text().strip()
+            file_name = sanitize_filename(raw_file_name if raw_file_name else default_base)
+            save_location = resolve_save_location(self.csv_save_path_input.text())
+        except ValueError as exc:
+            QMessageBox.critical(self, "Input Error", str(exc))
+            return
+
+        ext = str(self.format_combo.currentData() or ".csv")
+        include_raw = self.raw_csv_checkbox.isChecked()
+        use_timestamp = self.timestamp_action.isChecked()
+        round_digits = self._current_round_digits()
+        layout = str(self.layout_combo.currentData() or "wide")
+
+        try:
+            if self._poll_rows:
+                header = list(self._poll_header)
+                rows = [list(r) for r in self._poll_rows]
+                resolved_ip, _ = self._resolve_ip_input(self.ip_combo.currentText())
+                metadata = {
+                    "version": __version__,
+                    "mode": "poll",
+                    "samples": self._poll_count,
+                    "plc_path": resolved_ip,
+                    "plc_identity": self._connected_identity_name,
+                    "tag_query": self._last_read_tag_text,
+                    "layout": layout,
+                    "round_digits": round_digits,
+                    "exported_at": datetime.now().isoformat(timespec="seconds"),
+                }
+                formatted_path, raw_path = _write_export_files(
+                    header=header,
+                    rows=rows,
+                    raw_data=None,
+                    poll_raw_history=self._poll_raw_history,
+                    file_name=file_name,
+                    save_location=save_location,
+                    ext=ext,
+                    include_raw=include_raw,
+                    use_timestamp=use_timestamp,
+                    metadata=metadata,
+                )
+            else:
+                assert self._last_batch is not None
+                header, rows = format_table(
+                    self._last_batch.raw_data,
+                    layout=layout,
+                    expanded_queries=self._last_batch.expanded_queries,
+                    round_digits=round_digits,
+                )
+                metadata = {
+                    "version": __version__,
+                    "plc_path": self._last_batch.ip_path,
+                    "plc_identity": self._connected_identity_name,
+                    "plc_info": self._last_batch.plc_info,
+                    "demo_mode": self._last_batch.is_demo,
+                    "tag_query": self._last_read_tag_text,
+                    "layout": layout,
+                    "round_digits": round_digits,
+                    "elapsed_sec": round(self._last_batch.elapsed_sec, 4),
+                    "exported_at": datetime.now().isoformat(timespec="seconds"),
+                }
+                formatted_path, raw_path = _write_export_files(
+                    header=header,
+                    rows=rows,
+                    raw_data=self._last_batch.raw_data,
+                    poll_raw_history=None,
+                    file_name=file_name,
+                    save_location=save_location,
+                    ext=ext,
+                    include_raw=include_raw,
+                    use_timestamp=use_timestamp,
+                    metadata=metadata,
+                )
+        except Exception as exc:
+            QMessageBox.critical(self, "Export Failed", f"Could not export data:\n{exc}")
+            return
+
+        self._last_exported_path = formatted_path
+        self._last_raw_path = raw_path or ""
+        self.open_last_file_action.setEnabled(True)
+        self.open_file_btn.setEnabled(True)
+        self.open_export_folder_btn.setEnabled(True)
+
+        base = os.path.basename(formatted_path)
+        raw_note = f" (+ {os.path.basename(raw_path)})" if raw_path else ""
+        self.preview_summary_label.setText(
+            f"{len(rows)} row{'' if len(rows) == 1 else 's'} × "
+            f"{len(header)} cols • Exported: {base}{raw_note}"
+        )
+        self.status_label.setText(f"Exported {base}{raw_note}.")
+        self._save_all_state()
 
     def _toggle_polling(self) -> None:
         if self._is_polling:
@@ -1685,26 +2370,39 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Input Error", str(exc))
             return
 
-        poll_path, _ = resolve_output_paths(
-            f"{probe_req['file_name']}_poll",
-            probe_req["save_location"],
-            ext=".csv",
-            include_raw=False,
-            use_timestamp=True,
-        )
+        poll_path = ""
+        if probe_req["auto_save"]:
+            poll_path, _ = resolve_output_paths(
+                f"{probe_req['file_name']}_poll",
+                probe_req["save_location"],
+                ext=".csv",
+                include_raw=False,
+                use_timestamp=True,
+            )
+
+        # Fresh session buffers for accumulated timestamped preview & live chart
+        self._last_batch = None
+        self._poll_header = []
+        self._poll_rows = []
+        self._poll_raw_history = []
+        self._poll_count = 0
+        self.table_model.clear()
+        self.live_chart_widget.reset_session(clear_selection=True)
+
         probe_req["poll_path"] = poll_path
         self._poll_csv_path = poll_path
         self._poll_snapshot = probe_req
-        self._poll_count = 0
         self._is_polling = True
 
         self.poll_btn.setText("Stop Polling")
         self.poll_btn.setObjectName("dangerButton")
         self.poll_btn.style().unpolish(self.poll_btn)
         self.poll_btn.style().polish(self.poll_btn)
+        self.read_btn.setEnabled(False)
         self.read_export_btn.setEnabled(False)
-        self.preview_btn.setEnabled(False)
+        self.export_btn.setEnabled(False)
         self.poll_interval_spin.setEnabled(False)
+        self.poll_auto_save_checkbox.setEnabled(False)
 
         interval_ms = self.poll_interval_spin.value() * 1000
         self._poll_timer.start(interval_ms)
@@ -1723,9 +2421,11 @@ class MainWindow(QMainWindow):
         self.poll_btn.setObjectName("")
         self.poll_btn.style().unpolish(self.poll_btn)
         self.poll_btn.style().polish(self.poll_btn)
+        self.read_btn.setEnabled(not self._is_busy)
         self.read_export_btn.setEnabled(not self._is_busy)
-        self.preview_btn.setEnabled(not self._is_busy)
+        self.export_btn.setEnabled(not self._is_busy and self._has_exportable_data())
         self.poll_interval_spin.setEnabled(not self._is_busy)
+        self.poll_auto_save_checkbox.setEnabled(not self._is_busy)
         self.status_label.setText(message)
 
     def _cancel_active_operation(self) -> None:
@@ -1749,11 +2449,13 @@ class MainWindow(QMainWindow):
             f"<b>Tag Reader Tool v{__version__}</b><br><br>"
             "Written by Parker Mojsiejenko.<br><br>"
             "Libraries:<br>"
-            "• pycomm3<br>• PySide6<br>• openpyxl",
+            "• pycomm3<br>• PySide6 (incl. QtCharts)<br>• openpyxl",
         )
 
     def closeEvent(self, event: QCloseEvent) -> None:
         self._stop_polling("Shutting down...")
+        if self._is_chart_popped_out and self._chart_popout is not None:
+            self._dock_chart_back()
         if self._cancel_event is not None:
             self._cancel_event.set()
         for worker in list(self._active_workers):

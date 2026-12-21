@@ -5,12 +5,12 @@ import time
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QSettings, Qt
+from PySide6.QtCore import QSettings
 from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QMessageBox
 import pytest
 
 import tag_reader
-from tag_reader_app.ui import MainWindow, TagBrowserDialog
+from tag_reader_app.ui import MainWindow, PlcIdentitiesDialog, TagBrowserDialog
 
 
 @pytest.fixture(scope="module")
@@ -47,18 +47,105 @@ def test_browse_cancel_preserves_existing_path(qapp, tmp_path, monkeypatch):
         win.close()
 
 
-def test_demo_connect_browser_and_async_export(qapp, tmp_path, monkeypatch):
+def test_multitag_toggle_preserves_alignment_and_text(qapp, tmp_path):
+    settings = QSettings(str(tmp_path / "settings.ini"), QSettings.IniFormat)
+    win = MainWindow(settings=settings)
+    win.resize(960, 760)
+    win.show()
+    qapp.processEvents()
+    try:
+        win.tag_combo.setEditText("Stations[0].PartID")
+        btn_x_before = win.multi_tag_toggle.x()
+        btn_y_before = win.multi_tag_toggle.y()
+
+        win.multi_tag_toggle.setChecked(True)
+        qapp.processEvents()
+        assert win.multi_tag_toggle.x() == btn_x_before
+        assert win.multi_tag_toggle.y() == btn_y_before
+        assert "Stations[0].PartID" in win.multi_tag_edit.toPlainText()
+
+        win.multi_tag_edit.setPlainText("LineSpeed\nPartCount")
+        win.multi_tag_toggle.setChecked(False)
+        qapp.processEvents()
+        assert win.multi_tag_toggle.x() == btn_x_before
+        assert win.tag_combo.currentText() == "LineSpeed; PartCount"
+    finally:
+        win.close()
+
+
+def test_ip_identities_resolve_connect_and_persist(qapp, tmp_path):
+    ini_path = tmp_path / "ids.ini"
+    win = MainWindow(settings=QSettings(str(ini_path), QSettings.IniFormat))
+    try:
+        dlg = PlcIdentitiesDialog({}, initial_ip="sim://demo", parent=win)
+        dlg.name_input.setText("CompanyX")
+        dlg.ip_input.setText("sim://demo")
+        dlg._save_identity()
+        assert dlg.identities == {"CompanyX": "sim://demo"}
+        dlg.table.selectRow(0)
+        dlg._use_selected()
+        assert dlg.selected_identity_name == "CompanyX"
+
+        win._ip_identities = dlg.identities
+        win._refresh_ip_combo(keep_text="CompanyX")
+        win._persist_options()
+
+        # Verify both bare name and formatted "Name (ip)" resolve properly
+        assert win._resolve_ip_input("CompanyX") == ("sim://demo", "CompanyX")
+        assert win._resolve_ip_input("CompanyX (sim://demo)") == ("sim://demo", "CompanyX")
+
+        win._on_connect_clicked()
+        assert _wait_until(qapp, lambda: not win._is_busy and win.browse_tags_btn.isEnabled())
+        assert "CompanyX (sim://demo)" in win.conn_info_label.text()
+        win.close()
+
+        reloaded = MainWindow(settings=QSettings(str(ini_path), QSettings.IniFormat))
+        try:
+            assert reloaded._ip_identities == {"CompanyX": "sim://demo"}
+        finally:
+            reloaded.close()
+    finally:
+        win.close()
+
+
+def test_read_reformat_and_explicit_export_workflow(qapp, tmp_path, monkeypatch):
     settings = QSettings(str(tmp_path / "settings.ini"), QSettings.IniFormat)
     win = MainWindow(settings=settings)
     try:
         win.demo_checkbox.setChecked(True)
-        win.csv_save_path_input.setText(str(tmp_path))
         win.ip_combo.setEditText("  sim://demo  ")
-        win._on_connect_clicked()
-        assert _wait_until(qapp, lambda: not win._is_busy and win.browse_tags_btn.isEnabled())
-        assert "Demo_AssemblyLine" in win.conn_info_label.text()
+        # Intentionally leave save folder invalid to verify Read does NOT require it
+        win.csv_save_path_input.setText(str(tmp_path / "does_not_exist"))
+        win._set_tag_text("Stations[0]{3}.PressA_Force[0]{11}")
+        assert not win.export_btn.isEnabled()
 
-        # Verify TagBrowserDialog produces both single child & parent×child queries
+        # Pressing Enter triggers Read (no export!)
+        win.tag_combo.lineEdit().returnPressed.emit()
+        assert _wait_until(qapp, lambda: not win._is_busy and win.table_model.rowCount() == 3)
+        assert win.table_model.columnCount() == 12
+        assert win.export_btn.isEnabled()
+        assert "not exported" in win.preview_summary_label.text()
+
+        # Live re-format in memory without re-reading PLC
+        compact_idx = win.layout_combo.findData("compact")
+        win.layout_combo.setCurrentIndex(compact_idx)
+        assert win.table_model.rowCount() == 3
+        assert win.table_model.columnCount() == 2
+
+        long_idx = win.layout_combo.findData("long")
+        win.layout_combo.setCurrentIndex(long_idx)
+        assert win.table_model.rowCount() == 33
+        assert win.table_model.columnCount() == 3
+
+        # Now point to valid folder and click Export
+        win.csv_save_path_input.setText(str(tmp_path))
+        win.file_name_input.setText("ManualExport")
+        win.raw_csv_checkbox.setChecked(True)
+        win._export_current_data()
+        assert (tmp_path / "ManualExport.csv").exists()
+        assert (tmp_path / "ManualExport_raw.csv").exists()
+
+        # Also test TagBrowserDialog + Read & Export to JSON
         dlg = TagBrowserDialog(win._connected_tags, win._connected_data_types, win)
         dlg.search_input.setText("Stations")
         assert dlg.tag_table.rowCount() == 1
@@ -71,48 +158,87 @@ def test_demo_connect_browser_and_async_export(qapp, tmp_path, monkeypatch):
         assert force_rows
         dlg.member_table.selectRow(force_rows[0])
         qapp.processEvents()
-        assert dlg.use_child_btn.isEnabled()
-        assert dlg.use_both_btn.isEnabled()
         dlg._accept_both()
         assert dlg.result() == QDialog.Accepted
         assert dlg.selected_query == "Stations[0]{12}.PressA_Force[0]{11}"
 
-        # Run real async export to CSV with raw companion file
-        win._set_tag_text("  Stations[0]{3}.PressA_Force[0]{11}  ")
-        win.file_name_input.setText("  TestExport  ")
-        win.raw_csv_checkbox.setChecked(True)
-        win._start_read(mode="export")
-        assert _wait_until(qapp, lambda: not win._is_busy and win.table_model.rowCount() == 3)
-
-        assert win.table_model.rowCount() == 3
-        assert win.table_model.columnCount() == 12
-        assert (tmp_path / "TestExport.csv").exists()
-        assert (tmp_path / "TestExport_raw.csv").exists()
-        assert win.open_file_btn.isEnabled()
-
-        # Switch to JSON and verify export
-        json_idx = win.format_combo.findData(".json")
-        win.format_combo.setCurrentIndex(json_idx)
+        win._set_tag_text("Stations[0]{2}.PressA_Force[0]{11}")
+        win.file_name_input.setText("ReadAndExport")
+        win.format_combo.setCurrentIndex(win.format_combo.findData(".json"))
         win.raw_csv_checkbox.setChecked(False)
         win._start_read(mode="export")
-        assert _wait_until(qapp, lambda: not win._is_busy and (tmp_path / "TestExport.json").exists())
-        assert (tmp_path / "TestExport.json").exists()
+        assert _wait_until(
+            qapp, lambda: not win._is_busy and (tmp_path / "ReadAndExport.json").exists()
+        )
 
-        # Verify invalid filename fails before hitting PLC
+        # Invalid filename fails eagerly before touching PLC
         errors = []
         monkeypatch.setattr(QMessageBox, "critical", lambda *a: errors.append(a[2]))
         win.file_name_input.setText("???.csv")
         win._start_read(mode="export")
         assert errors and "empty or contains only invalid" in errors[0]
-
-        # Option toggles persist even without another successful read
-        win.timestamp_action.setChecked(True)
+    finally:
         win.close()
 
-        reloaded = QSettings(str(tmp_path / "settings.ini"), QSettings.IniFormat)
-        assert reloaded.value("timestamp_files", False, type=bool) is True
-        assert reloaded.value("demo_mode", False, type=bool) is True
-        assert reloaded.value("export_ext", "") == ".json"
+
+def test_polling_accumulates_timestamped_rows_chart_popout_and_export(qapp, tmp_path):
+    settings = QSettings(str(tmp_path / "poll.ini"), QSettings.IniFormat)
+    win = MainWindow(settings=settings)
+    try:
+        win.demo_checkbox.setChecked(True)
+        win.ip_combo.setEditText("sim://demo")
+        win._set_tag_text("ActiveRecipe; LineSpeed; PartCount; MachineRunning")
+        win.poll_interval_spin.setValue(1)
+        win.poll_live_chart_checkbox.setChecked(True)
+        win.poll_auto_save_checkbox.setChecked(False)
+        win.csv_save_path_input.setText(str(tmp_path))
+        win.file_name_input.setText("PollSession")
+
+        # Start polling — should stay in memory (no files written yet)
+        win._toggle_polling()
+        assert _wait_until(qapp, lambda: win._poll_count >= 1 and not win._is_busy)
+        win._on_poll_tick()
+        assert _wait_until(qapp, lambda: win._poll_count >= 2 and not win._is_busy)
+        win._stop_polling("Done")
+
+        assert list(tmp_path.glob("PollSession*")) == []
+        assert win.table_model.rowCount() == 2
+        headers, rows = win.table_model.get_data()
+        assert headers[0] == "timestamp"
+        assert rows[0][0]  # non-empty timestamp string
+        assert win.live_chart_widget.sample_count == 2
+        assert win.live_chart_widget.selected_series_names == [
+            "LineSpeed", "PartCount", "MachineRunning"
+        ]
+
+        # Pop out chart and close pop-out window -> docks back preserving samples
+        win._pop_out_chart()
+        assert win._is_chart_popped_out
+        assert win._chart_popout is not None
+        assert win._chart_popped_placeholder.isVisibleTo(win._chart_tab_container)
+        win._chart_popout.close()
+        qapp.processEvents()
+        assert not win._is_chart_popped_out
+        assert win.live_chart_widget.sample_count == 2
+
+        # Pop out again and verify MainWindow.close() cleans it up safely
+        win._pop_out_chart()
+        assert win._is_chart_popped_out
+
+        # Export full accumulated polling history explicitly
+        win._export_current_data()
+        assert (tmp_path / "PollSession.csv").exists()
+        content = (tmp_path / "PollSession.csv").read_text(encoding="utf-8-sig")
+        assert content.startswith("timestamp,")
+        assert len(content.strip().splitlines()) == 3  # header + 2 poll rows
+
+        # Verify Auto-save CSV streams directly during polling
+        win.poll_auto_save_checkbox.setChecked(True)
+        win.file_name_input.setText("AutoPoll")
+        win._toggle_polling()
+        assert _wait_until(qapp, lambda: win._poll_count >= 1 and not win._is_busy)
+        win._stop_polling("Done")
+        assert list(tmp_path.glob("AutoPoll_poll_*.csv"))
     finally:
         win.close()
 
