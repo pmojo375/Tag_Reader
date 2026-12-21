@@ -1,1 +1,9 @@
-/venv
+venv/
+.venv/
+build/
+dist/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.log
+*.egg-info/
