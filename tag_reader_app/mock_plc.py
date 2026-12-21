@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import logging
 import math
 import time
 from typing import Any
@@ -252,6 +253,8 @@ class MockLogixDriver:
         self._init_program_tags = init_program_tags
         self._connected = False
         self._read_counter = 0
+        self._cancel_event: Any | None = None
+        self._timeout = 5.0
 
         self.info = {
             "vendor": "Rockwell Automation/Allen-Bradley (Simulated)",
@@ -310,8 +313,10 @@ class MockLogixDriver:
                 )
 
         self._connected = True
+        self._cancel_event = cancel_event
+        self._timeout = timeout
+        self.data_types = copy.deepcopy(self._data_types)
         if self._init_tags:
-            self.data_types = copy.deepcopy(self._data_types)
             self.get_tag_list(program="*" if self._init_program_tags else None)
         return True
 
@@ -326,6 +331,15 @@ class MockLogixDriver:
         self.close()
 
     def get_tag_list(self, program: str | None = None) -> list[dict[str, Any]]:
+        if self._path.lower() == "sim://slowtags":
+            # Simulate a big controller: connect is instant, tag/UDT upload is slow.
+            pw_log = logging.getLogger("pycomm3.logix_driver.LogixDriver")
+            for step in range(40):
+                self._wait_interruptible(0.1, 60.0, getattr(self, "_cancel_event", None))
+                if step % 2 == 0:
+                    pw_log.debug("Uploaded %d tags, last instance: %d", 80, (step + 1) * 80)
+                else:
+                    pw_log.debug("Getting data type for id %d", 1000 + step)
         if program == "*":
             selected = dict(self._all_tags)
         elif program is None:

@@ -228,6 +228,7 @@ class PlcConnectWorker(QThread):
     """Background worker for connecting to a PLC and uploading its tag list."""
 
     connect_completed = Signal(bool, object, str, str, object)
+    status_changed = Signal(str)
 
     def __init__(
         self,
@@ -257,6 +258,7 @@ class PlcConnectWorker(QThread):
                 timeout=self._timeout,
                 force_demo=self._force_demo,
                 cancel_event=self._cancel_event,
+                status_cb=self.status_changed.emit,
             )
             self.connect_completed.emit(
                 True, info, "", self._ip_path, self._identity_name
@@ -559,6 +561,7 @@ class HelpDialog(QDialog):
             <ul>
               <li><code>sim://offline</code> — test unreachable PLC error handling.</li>
               <li><code>sim://slow</code> — test cancelling an in-flight connection.</li>
+              <li><code>sim://slowtags</code> — instant connect, slow tag-list upload (tests progress + Cancel).</li>
               <li>Use <b>Help → Load Demo Example</b> to load sample queries in one click.</li>
             </ul>
 
@@ -915,6 +918,7 @@ class MainWindow(QMainWindow):
         self._busy_base_text = ""
         self._busy_started = 0.0
         self._busy_timeout_sec = 0.0
+        self._busy_timeout_conf = 0.0
 
         self.setWindowTitle(f"Tag Reader Tool v{__version__}")
         self.setMinimumSize(940, 780)
@@ -1938,6 +1942,7 @@ class MainWindow(QMainWindow):
             self._busy_base_text = status_text or "Working..."
             self._busy_started = time.monotonic()
             self._busy_timeout_sec = float(timeout_sec)
+            self._busy_timeout_conf = float(timeout_sec)
             self._busy_timer.start()
         elif not busy:
             self._busy_timer.stop()
@@ -1968,6 +1973,23 @@ class MainWindow(QMainWindow):
 
         if status_text:
             self.status_label.setText(status_text)
+
+    def _on_busy_status(self, text: str) -> None:
+        """Phase update from a worker thread (e.g. connecting -> uploading tag list)."""
+        if not self._is_busy:
+            return
+        self._busy_base_text = text
+        if text.startswith(("Connected.", "Uploading")):
+            # The connect timeout no longer applies once the PLC answered; the tag
+            # upload can legitimately take a while, so show elapsed time + hint.
+            self._busy_timeout_sec = 0.0
+            self._busy_base_text = f"{text} (press Cancel to abort)"
+            self._busy_started = time.monotonic() if text.startswith("Connected.") else self._busy_started
+        else:
+            self._busy_timeout_sec = getattr(self, "_busy_timeout_conf", 0.0)
+        if not self._busy_timer.isActive():
+            self._busy_timer.start()
+        self._on_busy_timer_tick()
 
     def _on_busy_timer_tick(self) -> None:
         if not self._is_busy or not self._busy_base_text:
@@ -2062,6 +2084,7 @@ class MainWindow(QMainWindow):
             identity_name=identity_name,
             parent=self,
         )
+        worker.status_changed.connect(self._on_busy_status, Qt.QueuedConnection)
         worker.connect_completed.connect(self._on_connect_finished, Qt.QueuedConnection)
         self._track_worker(worker)
         worker.start()
@@ -2175,7 +2198,7 @@ class MainWindow(QMainWindow):
         self._set_busy(True, "Starting read...", timeout_sec=float(request["timeout"]))
 
         worker = TagReadWorker(self.session, request, self._cancel_event, parent=self)
-        worker.status_changed.connect(self.status_label.setText, Qt.QueuedConnection)
+        worker.status_changed.connect(self._on_busy_status, Qt.QueuedConnection)
         worker.read_completed.connect(self._on_read_finished, Qt.QueuedConnection)
         self._track_worker(worker)
         worker.start()

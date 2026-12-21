@@ -18,7 +18,7 @@ from typing import Any, Callable
 
 from pycomm3 import LogixDriver
 from pycomm3.cip_driver import parse_connection_path
-from pycomm3.exceptions import CommError
+from pycomm3.exceptions import CommError, RequestError
 from pycomm3.socket_ import HEADER_SIZE, Socket as PycommSocket
 
 from .formatter import flatten_read_results
@@ -324,6 +324,55 @@ def _lookup_tag_dimensions(tags: dict[str, Any], base_tag_name: str) -> list[int
     return dims or None
 
 
+class _TagListUploadError(ConnectionError):
+    """Raised when the PLC connected fine but uploading its tag list failed."""
+
+
+class _UploadProgress(logging.Handler):
+    """Counts pycomm3 tag-list upload log records to give the user live progress."""
+
+    def __init__(self, status_cb: Callable[[str], None] | None) -> None:
+        super().__init__(level=logging.DEBUG)
+        self._status_cb = status_cb
+        self._started = time.monotonic()
+        self._last_emit = 0.0
+        self.tag_count = 0
+        self.type_count = 0
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            msg = record.getMessage()
+        except Exception:
+            return
+        if msg.startswith("Uploaded "):
+            parts = msg.split()
+            if len(parts) > 1 and parts[1].isdigit():
+                self.tag_count += int(parts[1])
+        elif msg.startswith("Getting data type for id"):
+            self.type_count += 1
+        else:
+            return
+        self.report()
+
+    def report(self, force: bool = False) -> None:
+        if self._status_cb is None:
+            return
+        now = time.monotonic()
+        if not force and now - self._last_emit < 0.25:
+            return
+        self._last_emit = now
+        parts = []
+        if self.tag_count:
+            parts.append(f"{self.tag_count} tags")
+        if self.type_count:
+            parts.append(f"{self.type_count} data types")
+        detail = f": {', '.join(parts)}" if parts else ""
+        try:
+            self._status_cb(f"Uploading tag list from PLC{detail}")
+        except Exception:
+            pass
+
+
 class PlcSessionManager:
     """Maintains a reusable LogixDriver (or MockLogixDriver) session with abort support."""
 
@@ -383,25 +432,34 @@ class PlcSessionManager:
         timeout: float,
         use_demo: bool,
         cancel_event: threading.Event | None,
+        status_cb: Callable[[str], None] | None = None,
     ) -> Any:
         eff_timeout = max(float(timeout), 0.1)
 
         if use_demo:
             driver = MockLogixDriver(
                 path,
-                init_tags=True,
+                init_tags=False,
                 init_program_tags=init_program_tags,
             )
             driver.open(timeout=eff_timeout, cancel_event=cancel_event)
+            try:
+                self._upload_tag_list(driver, init_program_tags, cancel_event, status_cb)
+            except BaseException:
+                self._safe_discard_driver(driver)
+                raise
             return driver
 
         host, port, _ = parse_connection_path(path, True)
         target_port = port or 44818
         _preflight_tcp(host, target_port, eff_timeout, cancel_event)
 
+        # Connect first WITHOUT the tag upload. The upload is a separate, visible and
+        # cancellable phase (it can take 10-30+ s on big controllers and is not
+        # something the connect timeout should - or could - bound).
         driver = LogixDriver(
             path,
-            init_tags=True,
+            init_tags=False,
             init_program_tags=init_program_tags,
         )
         # pycomm3 1.2.x configures socket timeout via property/_cfg; pre-attach safe socket
@@ -430,9 +488,15 @@ class PlcSessionManager:
                 raise ConnectionError(
                     f"Failed to register EtherNet/IP session with {host}:{target_port}."
                 )
+            self._upload_tag_list(driver, init_program_tags, cancel_event, status_cb)
             return driver
         except InterruptedError:
             self._safe_discard_driver(driver)
+            raise
+        except _TagListUploadError:
+            self._safe_discard_driver(driver)
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError("Connection cancelled.")
             raise
         except Exception as exc:
             self._safe_discard_driver(driver)
@@ -444,6 +508,45 @@ class PlcSessionManager:
             with self._pending_lock:
                 if self._pending_driver is driver:
                     self._pending_driver = None
+
+    def _upload_tag_list(
+        self,
+        driver: Any,
+        init_program_tags: bool,
+        cancel_event: threading.Event | None,
+        status_cb: Callable[[str], None] | None,
+    ) -> None:
+        """Upload controller (and optionally program) tags with live progress."""
+        if cancel_event is not None and cancel_event.is_set():
+            raise InterruptedError("Connection cancelled.")
+        if status_cb:
+            status_cb("Connected. Uploading tag list from PLC")
+        pw_logger = logging.getLogger("pycomm3.logix_driver.LogixDriver")
+        handler = _UploadProgress(status_cb)
+        prev_level = pw_logger.level
+        started = time.monotonic()
+        pw_logger.addHandler(handler)
+        if pw_logger.getEffectiveLevel() > logging.DEBUG:
+            pw_logger.setLevel(logging.DEBUG)
+        try:
+            driver.get_tag_list(program="*" if init_program_tags else None)
+        except InterruptedError:
+            raise
+        except Exception as exc:
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError("Connection cancelled.") from exc
+            raise _TagListUploadError(
+                f"Connected to the PLC, but uploading its tag list failed: {exc}"
+            ) from exc
+        finally:
+            pw_logger.removeHandler(handler)
+            pw_logger.setLevel(prev_level)
+        logger.info(
+            "Tag list uploaded in %.1fs (%d tags, %d data types)",
+            time.monotonic() - started,
+            len(getattr(driver, "tags", {}) or {}),
+            len(getattr(driver, "data_types", {}) or {}),
+        )
 
     def _safe_discard_driver(self, driver: Any) -> None:
         self._force_close_socket(driver)
@@ -459,6 +562,7 @@ class PlcSessionManager:
         timeout: float = 5.0,
         force_demo: bool = False,
         cancel_event: threading.Event | None = None,
+        status_cb: Callable[[str], None] | None = None,
     ) -> dict[str, Any]:
         cleaned_path = path.strip()
         if not cleaned_path and not force_demo:
@@ -501,6 +605,7 @@ class PlcSessionManager:
             timeout,
             use_demo,
             cancel_event,
+            status_cb,
         )
 
         if cancel_event is not None and cancel_event.is_set():
@@ -551,6 +656,7 @@ class PlcSessionManager:
             timeout=timeout,
             force_demo=force_demo,
             cancel_event=cancel_event,
+            status_cb=status_cb,
         )
         _check_cancelled()
 
@@ -600,6 +706,10 @@ class PlcSessionManager:
             raise
         except Exception as first_err:
             _check_cancelled()
+            if isinstance(first_err, RequestError):
+                # Bad tag name / unsupported request: reconnecting (and re-uploading
+                # the whole tag list) won't help.
+                raise
             # One transparent reconnect in case a cached socket went stale
             logger.warning("Read failed (%s); attempting single reconnect...", first_err)
             self.disconnect()
@@ -609,6 +719,7 @@ class PlcSessionManager:
                 timeout=timeout,
                 force_demo=force_demo,
                 cancel_event=cancel_event,
+                status_cb=status_cb,
             )
             results = _execute_read()
 

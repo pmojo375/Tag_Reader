@@ -10,7 +10,7 @@ Includes a **built-in simulated PLC (Demo Mode)** so you can test every feature 
 - **Read-First Workflow**: **Read** (or **Enter**) loads tags into the preview table without writing any file. Switch **Layout** or **Round Floats** live after reading, then click **Export** (`Ctrl+S`) when ready — or use **Read & Export** (`Ctrl+Shift+Enter`) to do both in one step.
 - **Timestamped Polling & Pop-Out Live Chart**: Poll on an interval to append timestamped rows to the **Table** tab (kept in memory until **Export**, with optional **Auto-save CSV**). Enable **Live Chart** to plot numeric and boolean tags on the **Live Chart** tab — complete with a searchable tag selector for UDTs / multi-tag reads and **Pop Out** / **Dock Back** support for multi-monitor setups.
 - **Smart Multi-Index Array Control**: Read a nested child array (`Stations[3].PressA_Force[0]{11}`), expand both parent and child dimensions using inline syntax (`Stations[0]{5}.PressA_Force[0]{11}`) or trailing shorthand (`Stations[0].PressA_Force[0]{5}{11}`), keep an explicit outer index (`Stations[3]{1}.PressA_Force[0]{10}`), or use `{*}` wildcards to pull full array lengths automatically.
-- **Built-in Demo PLC**: Toggle **Demo PLC** (or connect to `sim://demo`) to test tag browsing, nested UDT arrays, 2D arrays, UTF-8 strings, leading-zero barcodes, float rounding, polling, charting, and error flows (`sim://offline`, `sim://slow`).
+- **Built-in Demo PLC**: Toggle **Demo PLC** (or connect to `sim://demo`) to test tag browsing, nested UDT arrays, 2D arrays, UTF-8 strings, leading-zero barcodes, float rounding, polling, charting, and error flows (`sim://offline`, `sim://slow`, `sim://slowtags`).
 - **Tag Browser & Autocomplete**: Browse controller- and program-scoped tags, inspect UDT members and array sizes, and insert single, child-only, or parent × child queries in one click.
 - **Connection Reuse & Multi-Tag Batching**: Reuses the `LogixDriver` session across reads for faster round-trips and packs multiple queries into batched requests. Use the **Multi-Tag** button for pasting vertical multi-line lists or separate tags with `;`.
 - **Flexible Exports**:
@@ -47,6 +47,7 @@ To test with no physical PLC:
 5. Click **Start Polling** (e.g. `ActiveRecipe; LineSpeed; PartCount; MachineRunning`) to watch timestamped rows accumulate in **Table** and trend lines plot on **Live Chart** (click **Pop Out** to test the detached chart window).
    - Use `sim://offline` to test unreachable PLC error handling.
    - Use `sim://slow` to test cancelling an active connection.
+   - Use `sim://slowtags` to test the tag-list upload progress display and Cancel.
 
 ## Tag Query Syntax Examples
 

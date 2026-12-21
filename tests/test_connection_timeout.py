@@ -137,3 +137,34 @@ def test_invalid_hostname_fails_promptly():
     with pytest.raises((TimeoutError, ConnectionError)):
         session.connect("nonexistent.invalid", timeout=1.0)
     assert time.monotonic() - start < 2.5
+
+
+def test_slow_tag_upload_reports_progress_and_can_be_cancelled():
+    session = PlcSessionManager()
+    messages: list[str] = []
+    cancel_event = threading.Event()
+
+    def _status(msg: str) -> None:
+        messages.append(msg)
+        if msg.startswith("Uploading tag list from PLC: "):
+            cancel_event.set()
+
+    start = time.monotonic()
+    with pytest.raises(InterruptedError):
+        session.connect(
+            "sim://slowtags", timeout=0.5, cancel_event=cancel_event, status_cb=_status
+        )
+    elapsed = time.monotonic() - start
+    assert elapsed < 3.5, f"Cancel during tag upload should be prompt, took {elapsed:.2f}s"
+    assert any("Uploading tag list" in m for m in messages)
+    assert any("tags" in m for m in messages)
+    assert not session.is_connected
+
+
+def test_slow_tag_upload_is_not_bounded_by_connect_timeout():
+    """The connect timeout (0.5s) must not abort a healthy-but-slow tag upload."""
+    session = PlcSessionManager()
+    info = session.connect("sim://slowtags", timeout=0.5)
+    assert info["tags"]
+    assert session.is_connected
+    session.disconnect()
