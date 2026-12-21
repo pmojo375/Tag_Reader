@@ -269,16 +269,45 @@ class MockLogixDriver:
     def connected(self) -> bool:
         return self._connected
 
-    def open(self) -> bool:
+    def _wait_interruptible(
+        self,
+        duration: float,
+        timeout: float,
+        cancel_event: Any | None,
+    ) -> bool:
+        """Sleep up to duration checking cancel_event and timeout; returns True if timed out."""
+        start = time.monotonic()
+        wait_until = start + duration
+        timeout_at = start + max(float(timeout), 0.1)
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError("Connection cancelled.")
+            now = time.monotonic()
+            if now >= timeout_at:
+                return True
+            if now >= wait_until:
+                return False
+            remaining = min(0.05, wait_until - now, timeout_at - now)
+            time.sleep(max(0.005, remaining))
+
+    def open(
+        self,
+        timeout: float = 5.0,
+        cancel_event: Any | None = None,
+    ) -> bool:
         lower = self._path.lower()
         if lower in {"sim://offline", "offline"}:
-            time.sleep(0.25)
+            self._wait_interruptible(0.25, timeout, cancel_event)
             raise ConnectionError(f"Simulated PLC is unreachable: {self._path}")
         if lower == "sim://timeout":
-            time.sleep(0.5)
+            self._wait_interruptible(min(float(timeout), 0.5), timeout, cancel_event)
             raise TimeoutError(f"Connection timed out waiting for {self._path}")
         if lower == "sim://slow":
-            time.sleep(1.5)
+            timed_out = self._wait_interruptible(3.0, timeout, cancel_event)
+            if timed_out:
+                raise TimeoutError(
+                    f"Connection to {self._path} timed out after {timeout:g}s."
+                )
 
         self._connected = True
         if self._init_tags:

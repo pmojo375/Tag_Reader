@@ -254,3 +254,40 @@ def test_legacy_compact_wide_migration(qapp, tmp_path):
         assert win.layout_combo.currentData() == "compact"
     finally:
         win.close()
+
+
+def test_ui_connect_timeout_and_cancel_blackhole(qapp, tmp_path, monkeypatch):
+    from tests.test_connection_timeout import _start_tcp_server
+
+    port, cleanup = _start_tcp_server("blackhole")
+    warnings = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a: warnings.append(a[2]))
+
+    settings = QSettings(str(tmp_path / "timeout.ini"), QSettings.IniFormat)
+    win = MainWindow(settings=settings)
+    try:
+        win.demo_checkbox.setChecked(False)
+        win.ip_combo.setEditText(f"127.0.0.1:{port}")
+        win.timeout_spin.setValue(1)
+
+        start = time.monotonic()
+        win._on_connect_clicked()
+        assert _wait_until(qapp, lambda: not win._is_busy, timeout=3.5)
+        assert time.monotonic() - start < 3.0
+        assert warnings and "timed out" in warnings[0].lower()
+
+        # Now test cancelling a long-timeout hung connection
+        warnings.clear()
+        win.timeout_spin.setValue(10)
+        start = time.monotonic()
+        win._on_connect_clicked()
+        assert _wait_until(qapp, lambda: win._is_busy, timeout=1.0)
+        time.sleep(0.2)
+        win._cancel_active_operation()
+        assert _wait_until(qapp, lambda: not win._is_busy, timeout=2.0)
+        assert time.monotonic() - start < 1.5
+        assert win.status_label.text() == "Connection cancelled."
+        assert not warnings
+    finally:
+        win.close()
+        cleanup()

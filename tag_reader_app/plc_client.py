@@ -1,17 +1,25 @@
-"""PLC connection reuse, metadata lookup, batched tag reads, paths, and logging."""
+"""PLC connection reuse, bounded timeouts, instant abort, batched reads, paths, and logging."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+import errno
+import ipaddress
 import logging
 from logging.handlers import RotatingFileHandler
 import os
+import select
+import socket
+import struct
 import sys
 import threading
 import time
 from typing import Any, Callable
 
 from pycomm3 import LogixDriver
+from pycomm3.cip_driver import parse_connection_path
+from pycomm3.exceptions import CommError
+from pycomm3.socket_ import HEADER_SIZE, Socket as PycommSocket
 
 from .formatter import flatten_read_results
 from .mock_plc import MockLogixDriver, is_demo_path
@@ -26,6 +34,20 @@ from .tag_query import (
 logger = logging.getLogger("tag_reader")
 _log_handler: RotatingFileHandler | None = None
 _log_lock = threading.Lock()
+
+_IN_PROGRESS_ERRNOS = frozenset(
+    code
+    for code in (
+        errno.EINPROGRESS,
+        errno.EWOULDBLOCK,
+        errno.EAGAIN,
+        getattr(errno, "WSAEINPROGRESS", 10036),
+        getattr(errno, "WSAEWOULDBLOCK", 10035),
+        10035,
+        10036,
+    )
+    if code is not None
+)
 
 
 def _base_dir() -> str:
@@ -109,6 +131,171 @@ def set_debug_logging(enabled: bool) -> str:
     return log_path
 
 
+class _SafePycommSocket(PycommSocket):
+    """pycomm3 Socket subclass that avoids infinite recv loops and unbounded IP DNS calls."""
+
+    def connect(self, host: str, port: int) -> None:
+        try:
+            try:
+                ipaddress.ip_address(host)
+                resolved = host
+            except ValueError:
+                resolved = socket.gethostbyname(host)
+            self.sock.connect((resolved, port))
+        except socket.timeout as err:
+            raise CommError(f"Timed out connecting to {host}:{port}") from err
+        except OSError as err:
+            raise CommError(f"Failed to open socket to {host}:{port}: {err}") from err
+
+    def receive(self, timeout: float = 0) -> bytes:
+        try:
+            if timeout != 0:
+                self.sock.settimeout(timeout)
+
+            data = self.sock.recv(256)
+            if not data:
+                raise CommError("PLC closed the connection unexpectedly.")
+
+            while len(data) < HEADER_SIZE:
+                chunk = self.sock.recv(HEADER_SIZE - len(data))
+                if not chunk:
+                    raise CommError("PLC closed the connection unexpectedly.")
+                data += chunk
+
+            data_len = struct.unpack_from("<H", data, 2)[0]
+            target_len = HEADER_SIZE + data_len
+            while len(data) < target_len:
+                chunk = self.sock.recv(min(4096, target_len - len(data)))
+                if not chunk:
+                    raise CommError("PLC closed the connection unexpectedly.")
+                data += chunk
+
+            return data
+        except CommError:
+            raise
+        except socket.timeout as err:
+            raise CommError("PLC did not respond before timeout.") from err
+        except OSError as err:
+            raise CommError(f"socket connection broken: {err}") from err
+
+
+def _resolve_host_bounded(
+    host: str,
+    port: int,
+    deadline: float,
+    timeout: float,
+    cancel_event: threading.Event | None,
+) -> str:
+    try:
+        ipaddress.ip_address(host)
+        return host
+    except ValueError:
+        pass
+
+    result_box: dict[str, Any] = {}
+    done = threading.Event()
+
+    def _lookup() -> None:
+        try:
+            infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
+            if infos:
+                result_box["ip"] = infos[0][4][0]
+            else:
+                result_box["error"] = OSError(f"No IPv4 address found for '{host}'")
+        except OSError as err:
+            result_box["error"] = err
+        finally:
+            done.set()
+
+    threading.Thread(target=_lookup, daemon=True).start()
+
+    while not done.is_set():
+        if cancel_event is not None and cancel_event.is_set():
+            raise InterruptedError("Connection cancelled.")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(
+                f"DNS lookup for '{host}' timed out after {timeout:g}s."
+            )
+        done.wait(min(0.05, remaining))
+
+    if "error" in result_box:
+        raise ConnectionError(f"Could not resolve host '{host}': {result_box['error']}")
+    return str(result_box["ip"])
+
+
+def _preflight_tcp(
+    host: str,
+    port: int,
+    timeout: float,
+    cancel_event: threading.Event | None,
+) -> str:
+    """Bounded, cancellable TCP reachability check before handing off to pycomm3."""
+    eff_timeout = max(float(timeout), 0.1)
+    deadline = time.monotonic() + eff_timeout
+    resolved_ip = _resolve_host_bounded(host, port, deadline, eff_timeout, cancel_event)
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.setblocking(False)
+        err = sock.connect_ex((resolved_ip, port))
+        if err != 0 and err not in _IN_PROGRESS_ERRNOS:
+            reason = os.strerror(err) if err < 10000 else f"error {err}"
+            raise ConnectionError(f"Cannot reach PLC at {host}:{port} ({reason}).")
+
+        while err != 0:
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError("Connection cancelled.")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(
+                    f"Connection to {host}:{port} timed out after {eff_timeout:g}s. "
+                    f"Check that the PLC IP is reachable and port {port} is open."
+                )
+            _, writable, exceptional = select.select([], [sock], [sock], min(0.05, remaining))
+            if writable or exceptional:
+                so_err = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                if so_err == 0:
+                    break
+                reason = os.strerror(so_err) if so_err < 10000 else f"error {so_err}"
+                raise ConnectionError(f"Cannot reach PLC at {host}:{port} ({reason}).")
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+    return resolved_ip
+
+
+def _has_cause(exc: BaseException, target_types: tuple[type[BaseException], ...]) -> BaseException | None:
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, target_types):
+            return cur
+        cur = cur.__cause__ or cur.__context__
+    return None
+
+
+def _format_open_exception(
+    exc: Exception,
+    host: str,
+    port: int,
+    timeout: float,
+) -> Exception:
+    if _has_cause(exc, (socket.timeout, TimeoutError)):
+        return TimeoutError(
+            f"Connection to {host}:{port} timed out after {timeout:g}s. "
+            "The device did not respond to EtherNet/IP requests."
+        )
+    cause = exc.__cause__ or exc.__context__
+    if cause is not None and str(cause) and str(cause) != str(exc):
+        return ConnectionError(f"Failed to connect to {host}:{port}: {cause}")
+    return ConnectionError(f"Failed to connect to {host}:{port}: {exc}")
+
+
 @dataclass
 class ReadBatchResult:
     """Result bundle returned by PlcSessionManager.read_queries."""
@@ -138,17 +325,40 @@ def _lookup_tag_dimensions(tags: dict[str, Any], base_tag_name: str) -> list[int
 
 
 class PlcSessionManager:
-    """Maintains a reusable LogixDriver (or MockLogixDriver) session."""
+    """Maintains a reusable LogixDriver (or MockLogixDriver) session with abort support."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
+        self._pending_lock = threading.Lock()
         self._driver: Any = None
+        self._pending_driver: Any = None
         self._key: tuple[str, bool, bool] | None = None
 
     @property
     def is_connected(self) -> bool:
         with self._lock:
             return bool(self._driver is not None and getattr(self._driver, "connected", False))
+
+    def _force_close_socket(self, driver: Any) -> None:
+        if driver is None:
+            return
+        sock_wrapper = getattr(driver, "_sock", None)
+        raw_sock = getattr(sock_wrapper, "sock", None)
+        if raw_sock is not None:
+            try:
+                raw_sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                raw_sock.close()
+            except OSError:
+                pass
+
+    def abort_pending(self) -> None:
+        """Immediately unblock any in-flight connect/read socket operation."""
+        with self._pending_lock:
+            pending = self._pending_driver
+        self._force_close_socket(pending)
 
     def _close_locked(self) -> None:
         if self._driver is not None:
@@ -157,10 +367,12 @@ class PlcSessionManager:
             except Exception:
                 logger.debug("Error closing PLC session", exc_info=True)
             finally:
+                self._force_close_socket(self._driver)
                 self._driver = None
                 self._key = None
 
     def disconnect(self) -> None:
+        self.abort_pending()
         with self._lock:
             self._close_locked()
 
@@ -170,26 +382,75 @@ class PlcSessionManager:
         init_program_tags: bool,
         timeout: float,
         use_demo: bool,
+        cancel_event: threading.Event | None,
     ) -> Any:
+        eff_timeout = max(float(timeout), 0.1)
+
         if use_demo:
             driver = MockLogixDriver(
                 path,
                 init_tags=True,
                 init_program_tags=init_program_tags,
             )
-            driver.open()
+            driver.open(timeout=eff_timeout, cancel_event=cancel_event)
             return driver
+
+        host, port, _ = parse_connection_path(path, True)
+        target_port = port or 44818
+        _preflight_tcp(host, target_port, eff_timeout, cancel_event)
 
         driver = LogixDriver(
             path,
             init_tags=True,
             init_program_tags=init_program_tags,
         )
-        # pycomm3 1.2.x configures socket timeout via _cfg rather than __init__ kwargs
-        if hasattr(driver, "_cfg") and isinstance(driver._cfg, dict):
-            driver._cfg["socket_timeout"] = float(timeout)
-        driver.open()
-        return driver
+        # pycomm3 1.2.x configures socket timeout via property/_cfg; pre-attach safe socket
+        driver.socket_timeout = eff_timeout
+        driver._sock = _SafePycommSocket(eff_timeout)
+
+        stop_watchdog = threading.Event()
+
+        def _watchdog() -> None:
+            while not stop_watchdog.is_set():
+                if cancel_event is not None and cancel_event.is_set():
+                    self._force_close_socket(driver)
+                    return
+                stop_watchdog.wait(0.05)
+
+        with self._pending_lock:
+            self._pending_driver = driver
+
+        watchdog_thread = threading.Thread(target=_watchdog, daemon=True)
+        watchdog_thread.start()
+        try:
+            opened = driver.open()
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError("Connection cancelled.")
+            if not opened:
+                raise ConnectionError(
+                    f"Failed to register EtherNet/IP session with {host}:{target_port}."
+                )
+            return driver
+        except InterruptedError:
+            self._safe_discard_driver(driver)
+            raise
+        except Exception as exc:
+            self._safe_discard_driver(driver)
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError("Connection cancelled.") from exc
+            raise _format_open_exception(exc, host, target_port, eff_timeout) from exc
+        finally:
+            stop_watchdog.set()
+            with self._pending_lock:
+                if self._pending_driver is driver:
+                    self._pending_driver = None
+
+    def _safe_discard_driver(self, driver: Any) -> None:
+        self._force_close_socket(driver)
+        try:
+            driver.close()
+        except Exception:
+            pass
 
     def connect(
         self,
@@ -197,6 +458,7 @@ class PlcSessionManager:
         init_program_tags: bool = True,
         timeout: float = 5.0,
         force_demo: bool = False,
+        cancel_event: threading.Event | None = None,
     ) -> dict[str, Any]:
         cleaned_path = path.strip()
         if not cleaned_path and not force_demo:
@@ -209,6 +471,7 @@ class PlcSessionManager:
 
         session_key = (effective_path, bool(init_program_tags), use_demo)
 
+        # Quick check/close under lock, then perform blocking I/O OUTSIDE self._lock
         with self._lock:
             if (
                 self._driver is not None
@@ -216,21 +479,38 @@ class PlcSessionManager:
                 and getattr(self._driver, "connected", False)
             ):
                 driver = self._driver
-            else:
-                self._close_locked()
-                logger.info(
-                    "Connecting to %s (demo=%s, program_tags=%s, timeout=%ss)",
-                    effective_path,
-                    use_demo,
-                    init_program_tags,
-                    timeout,
-                )
-                driver = self._open_driver(
-                    effective_path, init_program_tags, timeout, use_demo
-                )
-                self._driver = driver
-                self._key = session_key
+                return {
+                    "info": dict(getattr(driver, "info", {}) or {}),
+                    "tags": dict(getattr(driver, "tags", {}) or {}),
+                    "data_types": dict(getattr(driver, "data_types", {}) or {}),
+                    "is_demo": use_demo,
+                    "path": effective_path,
+                }
+            self._close_locked()
 
+        logger.info(
+            "Connecting to %s (demo=%s, program_tags=%s, timeout=%ss)",
+            effective_path,
+            use_demo,
+            init_program_tags,
+            timeout,
+        )
+        driver = self._open_driver(
+            effective_path,
+            init_program_tags,
+            timeout,
+            use_demo,
+            cancel_event,
+        )
+
+        if cancel_event is not None and cancel_event.is_set():
+            self._safe_discard_driver(driver)
+            raise InterruptedError("Connection cancelled.")
+
+        with self._lock:
+            self._close_locked()
+            self._driver = driver
+            self._key = session_key
             return {
                 "info": dict(getattr(driver, "info", {}) or {}),
                 "tags": dict(getattr(driver, "tags", {}) or {}),
@@ -270,6 +550,7 @@ class PlcSessionManager:
             init_program_tags=init_program_tags,
             timeout=timeout,
             force_demo=force_demo,
+            cancel_event=cancel_event,
         )
         _check_cancelled()
 
@@ -300,9 +581,17 @@ class PlcSessionManager:
 
         def _execute_read() -> list[Any]:
             with self._lock:
-                if self._driver is None or not getattr(self._driver, "connected", False):
+                driver = self._driver
+                if driver is None or not getattr(driver, "connected", False):
                     raise ConnectionError("PLC session is not connected.")
-                raw_res = self._driver.read(*all_requests)
+            with self._pending_lock:
+                self._pending_driver = driver
+            try:
+                raw_res = driver.read(*all_requests)
+            finally:
+                with self._pending_lock:
+                    if self._pending_driver is driver:
+                        self._pending_driver = None
             return raw_res if isinstance(raw_res, list) else [raw_res]
 
         try:
@@ -310,15 +599,16 @@ class PlcSessionManager:
         except InterruptedError:
             raise
         except Exception as first_err:
+            _check_cancelled()
             # One transparent reconnect in case a cached socket went stale
             logger.warning("Read failed (%s); attempting single reconnect...", first_err)
-            _check_cancelled()
             self.disconnect()
             session_info = self.connect(
                 ip_path,
                 init_program_tags=init_program_tags,
                 timeout=timeout,
                 force_demo=force_demo,
+                cancel_event=cancel_event,
             )
             results = _execute_read()
 

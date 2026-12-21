@@ -8,6 +8,7 @@ import json
 import os
 import re
 import threading
+import time
 from typing import Any
 
 from PySide6.QtCore import (
@@ -226,7 +227,7 @@ def _write_export_files(
 class PlcConnectWorker(QThread):
     """Background worker for connecting to a PLC and uploading its tag list."""
 
-    connect_completed = Signal(bool, object, str)
+    connect_completed = Signal(bool, object, str, str, object)
 
     def __init__(
         self,
@@ -235,6 +236,8 @@ class PlcConnectWorker(QThread):
         init_program_tags: bool,
         timeout: float,
         force_demo: bool,
+        cancel_event: threading.Event,
+        identity_name: str | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -243,6 +246,8 @@ class PlcConnectWorker(QThread):
         self._init_program_tags = init_program_tags
         self._timeout = timeout
         self._force_demo = force_demo
+        self._cancel_event = cancel_event
+        self._identity_name = identity_name
 
     def run(self) -> None:
         try:
@@ -251,10 +256,19 @@ class PlcConnectWorker(QThread):
                 init_program_tags=self._init_program_tags,
                 timeout=self._timeout,
                 force_demo=self._force_demo,
+                cancel_event=self._cancel_event,
             )
-            self.connect_completed.emit(True, info, "")
+            self.connect_completed.emit(
+                True, info, "", self._ip_path, self._identity_name
+            )
+        except InterruptedError:
+            self.connect_completed.emit(
+                False, None, "Connection cancelled.", self._ip_path, self._identity_name
+            )
         except Exception as exc:
-            self.connect_completed.emit(False, None, str(exc))
+            self.connect_completed.emit(
+                False, None, str(exc), self._ip_path, self._identity_name
+            )
 
 
 class TagReadWorker(QThread):
@@ -894,6 +908,13 @@ class MainWindow(QMainWindow):
 
         self._poll_timer = QTimer(self)
         self._poll_timer.timeout.connect(self._on_poll_tick)
+
+        self._busy_timer = QTimer(self)
+        self._busy_timer.setInterval(500)
+        self._busy_timer.timeout.connect(self._on_busy_timer_tick)
+        self._busy_base_text = ""
+        self._busy_started = 0.0
+        self._busy_timeout_sec = 0.0
 
         self.setWindowTitle(f"Tag Reader Tool v{__version__}")
         self.setMinimumSize(940, 780)
@@ -1903,10 +1924,25 @@ class MainWindow(QMainWindow):
     def _has_exportable_data(self) -> bool:
         return bool(self._poll_rows or self._last_batch is not None)
 
-    def _set_busy(self, busy: bool, status_text: str = "") -> None:
+    def _set_busy(
+        self,
+        busy: bool,
+        status_text: str = "",
+        timeout_sec: float = 0.0,
+    ) -> None:
         self._is_busy = busy
         self.progress_bar.setVisible(busy)
         self.cancel_btn.setEnabled(busy)
+
+        if busy and timeout_sec > 0:
+            self._busy_base_text = status_text or "Working..."
+            self._busy_started = time.monotonic()
+            self._busy_timeout_sec = float(timeout_sec)
+            self._busy_timer.start()
+        elif not busy:
+            self._busy_timer.stop()
+            self._busy_base_text = ""
+            self._busy_timeout_sec = 0.0
 
         lock_controls = busy
         self.ip_combo.setEnabled(not lock_controls)
@@ -1932,6 +1968,18 @@ class MainWindow(QMainWindow):
 
         if status_text:
             self.status_label.setText(status_text)
+
+    def _on_busy_timer_tick(self) -> None:
+        if not self._is_busy or not self._busy_base_text:
+            self._busy_timer.stop()
+            return
+        elapsed = int(time.monotonic() - self._busy_started)
+        if self._busy_timeout_sec > 0:
+            self.status_label.setText(
+                f"{self._busy_base_text} ({elapsed}s / {int(self._busy_timeout_sec)}s timeout)"
+            )
+        else:
+            self.status_label.setText(f"{self._busy_base_text} ({elapsed}s)")
 
     def _update_connection_ui(
         self,
@@ -1998,21 +2046,23 @@ class MainWindow(QMainWindow):
             )
             return
 
+        self.timeout_spin.interpretText()
+        timeout_val = float(self.timeout_spin.value())
         label = f"{identity_name} ({ip_path})" if identity_name else ip_path
         self._cancel_event = threading.Event()
-        self._set_busy(True, f"Connecting to {label}...")
+        self._set_busy(True, f"Connecting to {label}...", timeout_sec=timeout_val)
 
         worker = PlcConnectWorker(
             self.session,
             ip_path,
             init_program_tags=not self.skip_program_tags_action.isChecked(),
-            timeout=float(self.timeout_spin.value()),
+            timeout=timeout_val,
             force_demo=force_demo,
+            cancel_event=self._cancel_event,
+            identity_name=identity_name,
             parent=self,
         )
-        worker.connect_completed.connect(
-            lambda ok, info, err: self._on_connect_finished(ok, info, err, ip_path, identity_name)
-        )
+        worker.connect_completed.connect(self._on_connect_finished, Qt.QueuedConnection)
         self._track_worker(worker)
         worker.start()
 
@@ -2022,9 +2072,11 @@ class MainWindow(QMainWindow):
         info: Any,
         err: str,
         ip_path: str,
-        identity_name: str | None,
+        identity_name: Any,
     ) -> None:
-        cancelled = bool(self._cancel_event and self._cancel_event.is_set())
+        cancelled = bool(self._cancel_event and self._cancel_event.is_set()) or (
+            err == "Connection cancelled."
+        )
         self._cancel_event = None
         self._set_busy(False)
         if cancelled:
@@ -2057,6 +2109,7 @@ class MainWindow(QMainWindow):
     # ── Reading, Exporting, Polling ────────────────────────────────────────
 
     def _build_read_request(self, mode: str) -> dict[str, Any]:
+        self.timeout_spin.interpretText()
         tag_text = self._get_tag_text().strip()
         ip_path, identity_name = self._resolve_ip_input(self.ip_combo.currentText())
         force_demo = self.demo_mode_action.isChecked()
@@ -2119,11 +2172,11 @@ class MainWindow(QMainWindow):
 
     def _launch_read_worker(self, request: dict[str, Any]) -> None:
         self._cancel_event = threading.Event()
-        self._set_busy(True, "Starting read...")
+        self._set_busy(True, "Starting read...", timeout_sec=float(request["timeout"]))
 
         worker = TagReadWorker(self.session, request, self._cancel_event, parent=self)
-        worker.status_changed.connect(self.status_label.setText)
-        worker.read_completed.connect(self._on_read_finished)
+        worker.status_changed.connect(self.status_label.setText, Qt.QueuedConnection)
+        worker.read_completed.connect(self._on_read_finished, Qt.QueuedConnection)
         self._track_worker(worker)
         worker.start()
 
@@ -2433,6 +2486,7 @@ class MainWindow(QMainWindow):
             self._stop_polling("Polling cancelled.")
         if self._cancel_event is not None:
             self._cancel_event.set()
+            self.session.abort_pending()
             self.status_label.setText("Cancelling...")
             self.cancel_btn.setEnabled(False)
 
@@ -2458,9 +2512,10 @@ class MainWindow(QMainWindow):
             self._dock_chart_back()
         if self._cancel_event is not None:
             self._cancel_event.set()
+        self.session.abort_pending()
         for worker in list(self._active_workers):
             if worker.isRunning():
-                worker.wait(3000)
+                worker.wait(2000)
         self._save_all_state()
         self.session.disconnect()
         set_debug_logging(False)
